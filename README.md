@@ -44,13 +44,13 @@
 | 운영 도구 | 기본 kbox | `kboxd`(데몬/감시), `kboxctl`, `krun` fast path, proot sandbox 테스트 스크립트 포함 |
 | 검증 | WSL/단위 테스트 중심 | WSL unit/integration + **proot sandbox suite 195/0/0** 검증 |
 
-## 현재 상태 (z123 기준)
+## 현재 상태 (z125 기준)
 
-- 로컬 커밋: `000055965936` (`fix: install seccomp listener with WAIT_KILLABLE_RECV for self-signals`)
+- 로컬 커밋: `00004c91d441` (`fix: report single LKL CPU in affinity syscalls`)
 - proot sandbox 배포:
   - kbox sha256 `7b4271836f846a7d7f3cbfcbec27a0b6f3287b90d485f472bd768fb247eb029f`
   - liblkl sha256 `4d21436dd23ecb1ea6b993ed370144e2593ed0cb56668443cd60ce56aaa6e051`
-  - proot sandbox suite **195 passed, 0 failed, 0 skipped** (z120 restart/EINTR + z121/z123 signal supervisor 포함)
+  - proot sandbox suite **198 passed, 0 failed, 0 skipped** (z120 restart/EINTR + z121/z123 signal supervisor + z125 affinity 포함)
 - 검증 완료:
   - shared-LKL stack slot 회수 + keeper TLS reset (z97)
   - killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98)
@@ -68,6 +68,7 @@
   - 외부 SIGKILL fork-window 강화: default auto ptrace(`PTRACE_SEIZE` + `TRACEFORK|TRACEVFORK|TRACECLONE`, `KBOX_PTRACE_FORK=off/auto/require`) + 위임 fork notification pending-parent 테이블 + early child stop FD table clone fallback. 외부 SIGKILL이 fork parent를 event 처리 전에 죽여도(child initial stop은 도착) FD 상속 보장. deterministic `fork-window-test`(proot sandbox PASS). `KBOX_TEST_FORK_KILL_NTH`는 테스트 전용 hook(z110)
   - trap self-signal `kill`을 process-directed host `kill(pid)` 대신 current guest thread `tgkill`로 전달해 kbox SLIRP/LKL helper thread가 신호를 흡수하던 중첩 신호 flake 수정. SIGCHLD를 helper thread 생성 전에 전역 block해 signalfd가 모든 ptrace stop을 받도록 수정(z110)
   - true CLONE_VM P3 supervisor-VM(static vpid interp): supervisor 소유 shared-LKL + seccomp user-notif 구조에서 `KBOX_SUPERVISOR_VM=off|auto|require`(P4 default auto in seccomp+shared-LKL) 활성 시 고정 trampoline page로 native vfork/clone(vfork) 실행. vfork child exec는 shared parent stack을 건드리지 않는 stack-safe handoff(`-(KBOX_EXEC_HANDOFF_BASE+fd)` 토큰 → interp가 `execveat(fd,"",argv,envp,AT_EMPTY_PATH)` 재시도, supervisor CONTINUE)로 처리. static/dynamic ELF/shebang/interpreter/argv/env/CLOEXEC/FD/exec-failure PASS, clone3 vfork는 raw clone으로 번역해 6.8/6.18 모두 PASS, host env `off|auto|require` 검증/fallback 추가. WSL/proot sandbox supervisor-VM 17케이스 PASS, proot sandbox 178/0/0 · soak PASS(z114); P4: `KBOX_SUPERVISOR_VM` default auto(seccomp+shared-LKL), `KBOX_CLONE_VM` default off 유지(측정 trap true 12x/rewrite 41x 빠르나 in-process exec ENOTSUP), proot sandbox suite 182/0/0(z115)
+  - z125 sched_getaffinity/sched_setaffinity를 LKL 1-CPU topology에 맞춰 CPU0만 보고/허용(`nproc` 1); WSL 3모드+shared PASS, proot sandbox suite 198/0/0, guest user-space CPU 병렬과 LKL kernel syscall 직렬화 성능 실측(`kbox_phase1_z125_affinity_bench_20261220.md`)
   - z123 supervisor self-signal/SIGSYS 보호: `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`(fallback NEW_LISTENER, pre-5.19 EINVAL)로 supervisor 응답 전 non-fatal signal 보류 → `raise`/tkill/tgkill self-signal이 USER_NOTIF를 깨지 않음; z121에서 seccomp 모드 guest의 `sigaction(SIGSYS, SIG_IGN|SIG_DFL)`을 EPERM으로 막아 vpid TRAP handler 보호. proot sandbox signal-test supervisor 30/30 PASS, suite 195/0/0, soak PASS, kboxd pipeline/동시 redirect 정상(kbox_restarts=0)
   - z120 kboxd pipeline crash 수정: LKL ERESTART*(512~516) → seccomp USER_NOTIF 응답이 kernel restart_syscall(219)를 유발해 unknown ENOSYS가 agent poll을 죽이던 문제; `build_response()` ERESTART*→EINTR + `__NR_restart_syscall` fallback EINTR; `restart-eintr-test` 추가; proot sandbox kboxd pipeline 20/20·동시 redirect 5job 정상(kbox_restarts=0), suite 195/0/0, soak PASS
   - z118 soft-dirty stress/회귀 테스트: `tests/guest/vfork-sync-stress-test.c`(16MiB map, 3 rounds, cross-page write, pipe kernel write, MADV_DONTNEED re-fault, child-created 2MiB mmap, heap/untouched 보존) + fallback `KBOX_GMM_SOFTDIRTY=0` + trap/rewrite COW vfork+exec(vfork-test/posix-spawn-test/exec-shared-test) suite 추가; proot sandbox suite 194/0/0, WSL targeted PASS

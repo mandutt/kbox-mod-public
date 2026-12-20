@@ -4046,7 +4046,7 @@ static int virtual_proc_maps_content(const struct kbox_supervisor_ctx *ctx,
         if (l > 0 && line[l - 1] == '\n')
             line[--l] = '\0';
         if (strstr(line, "memfd:lkl") || strstr(line, "kbox-build") ||
-            strstr(line, "/var/lib/kbox") || strstr(line, "/opt/kbox"))
+            strstr(line, "/home/container") || strstr(line, "/opt/kbox"))
             keep = 0;
         if (keep && !strstr(line, "kbox-shadow")) {
             slash = strchr(line, '/');
@@ -6877,7 +6877,7 @@ static struct kbox_dispatch forward_statfs(
 
 /* forward_fstatfs.  Virtual FDs have no host descriptor, so CONTINUE handed the
  * host kernel a number that does not exist there and every fstatfs() came back
- * EBADF (measured with lockprobe on WSL and proot sandbox).  Answer from LKL instead.
+ * EBADF (measured with lockprobe on WSL and Altare).  Answer from LKL instead.
  */
 static struct kbox_dispatch forward_fstatfs(
     const struct kbox_syscall_request *req,
@@ -7149,7 +7149,7 @@ int dup_tracee_fd(pid_t pid, int tracee_fd)
 }
 
 /* Temporary duplicate of a tracee pipe/file fd via /proc for mixed poll.
- * Works where pidfd_getfd is blocked (proot sandbox). The opened mode selects the
+ * Works where pidfd_getfd is blocked (Altare). The opened mode selects the
  * pipe direction: O_WRONLY only when the caller polls for POLLOUT alone.
  */
 static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
@@ -7192,7 +7192,7 @@ static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
     return open(path, flags);
 }
 
-/* Duplicate a tracee host fd without pidfd_getfd (blocked on proot sandbox).
+/* Duplicate a tracee host fd without pidfd_getfd (blocked on Altare).
  * Order: pidfd_getfd -> supervisor sup_fd dup -> /proc/<pid>/fd open.
  * Returns a new supervisor fd (caller closes) or negative errno.
  */
@@ -8080,8 +8080,7 @@ int kbox_dispatch_try_local_fast_path(const struct kbox_host_nrs *h,
         nr == h->sched_yield || nr == h->sched_setparam ||
         nr == h->sched_getparam || nr == h->sched_setscheduler ||
         nr == h->sched_getscheduler || nr == h->sched_get_priority_max ||
-        nr == h->sched_get_priority_min || nr == h->sched_setaffinity ||
-        nr == h->sched_getaffinity || nr == h->getrlimit ||
+        nr == h->sched_get_priority_min || nr == h->getrlimit ||
         nr == h->getrusage || nr == h->nanosleep ||
         nr == h->clock_nanosleep ||
         nr == h->sysinfo) {
@@ -9591,6 +9590,74 @@ static struct kbox_dispatch forward_getcpu(
     return kbox_dispatch_value(0);
 }
 
+static int sched_affinity_pid_valid(const struct kbox_supervisor_ctx *ctx,
+                                    const struct kbox_syscall_request *req,
+                                    pid_t pid)
+{
+    if (pid == 0)
+        return 1;
+    if (pid < 0)
+        return 0;
+    if (pid == 1 || pid == ctx->child_pid ||
+        pid == (pid_t) kbox_syscall_request_pid(req))
+        return 1;
+    if (vproc_is_seccomp(ctx)) {
+        if (vproc_real_for_vpid(ctx, pid) > 0)
+            return 1;
+    }
+    return vproc_guest_member(ctx, pid);
+}
+
+/* LKL has one online CPU (cpu0); report/accept only that CPU in affinity
+ * queries.  Without this, host sched_getaffinity leaks the host CPU mask and
+ * tools such as nproc size worker pools for CPUs the guest kernel does not
+ * have. */
+static struct kbox_dispatch forward_sched_getaffinity(
+    const struct kbox_syscall_request *req,
+    struct kbox_supervisor_ctx *ctx)
+{
+    pid_t target = (pid_t) to_c_long_arg(kbox_syscall_request_arg(req, 0));
+    uint64_t len = kbox_syscall_request_arg(req, 1);
+    uint64_t remote = kbox_syscall_request_arg(req, 2);
+    unsigned long mask = 1UL;
+
+    if (!sched_affinity_pid_valid(ctx, req, target))
+        return kbox_dispatch_errno(ESRCH);
+    if (len < sizeof(mask))
+        return kbox_dispatch_errno(EINVAL);
+    if (remote == 0)
+        return kbox_dispatch_errno(EFAULT);
+    int rc = guest_mem_write(ctx, kbox_syscall_request_pid(req), remote,
+                             &mask, sizeof(mask));
+    if (rc < 0)
+        return kbox_dispatch_errno(-rc);
+    return kbox_dispatch_value((int64_t) sizeof(mask));
+}
+
+static struct kbox_dispatch forward_sched_setaffinity(
+    const struct kbox_syscall_request *req,
+    struct kbox_supervisor_ctx *ctx)
+{
+    pid_t target = (pid_t) to_c_long_arg(kbox_syscall_request_arg(req, 0));
+    uint64_t len = kbox_syscall_request_arg(req, 1);
+    uint64_t remote = kbox_syscall_request_arg(req, 2);
+    unsigned long mask = 0;
+
+    if (!sched_affinity_pid_valid(ctx, req, target))
+        return kbox_dispatch_errno(ESRCH);
+    if (len < sizeof(mask))
+        return kbox_dispatch_errno(EINVAL);
+    if (remote == 0)
+        return kbox_dispatch_errno(EFAULT);
+    int rc = guest_mem_read(ctx, kbox_syscall_request_pid(req), remote,
+                            &mask, sizeof(mask));
+    if (rc < 0)
+        return kbox_dispatch_errno(-rc);
+    if (mask != 1UL)
+        return kbox_dispatch_errno(EINVAL);
+    return kbox_dispatch_value(0);
+}
+
 /* ---- poll / ppoll forwarding ------------------------------------------ */
 
 struct kbox_pollfd_k {
@@ -10721,6 +10788,8 @@ static struct kbox_dispatch forward_signalfd4(
     _(sched_rr_get_interval, forward_sched_rr_get_interval)                   \
     _(memfd_create, forward_memfd_create)                                     \
     _(getcpu, forward_getcpu)                                                 \
+    _(sched_getaffinity, forward_sched_getaffinity)                           \
+    _(sched_setaffinity, forward_sched_setaffinity)                           \
     _(poll, forward_poll)                                                     \
     _(ppoll, forward_ppoll)                                                   \
     _(inotify_init1, forward_inotify_init1)                                           \
@@ -10783,7 +10852,6 @@ static struct kbox_dispatch forward_signalfd4(
     /* Scheduling. */                                                          \
     _(sched_yield) _(sched_setparam) _(sched_getparam) _(sched_setscheduler)   \
     _(sched_getscheduler) _(sched_get_priority_max) _(sched_get_priority_min)  \
-    _(sched_setaffinity) _(sched_getaffinity)                                  \
     /* I/O multiplexing (non-FD-creating multiplexers only). */                \
     /* Sleep is handled by LKL so that the guest actually blocks and the
      * timer IRQ path is exercised; the host CONTINUE re-issue returned

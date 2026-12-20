@@ -380,7 +380,7 @@ expect_success "umask-test" \
 echo ""
 echo "--- Guest test programs ---"
 
-for test_prog in dup-test clock-test signal-test signal-safety-test restart-eintr-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test fork-window-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test signal-altstack-test signal-altstack-overflow-test; do
+for test_prog in dup-test clock-test signal-test signal-safety-test restart-eintr-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test fork-window-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test signal-altstack-test signal-altstack-overflow-test cpu-affinity-test; do
     if guest_has_test "$test_prog"; then
         if [ "$test_prog" = "fork-window-test" ]; then
             expect_output "$test_prog" "PASS: fork_window" \
@@ -405,6 +405,14 @@ for test_prog in dup-test clock-test signal-test signal-safety-test restart-eint
         SKIP=$((SKIP + 1))
     fi
 done
+
+# LKL exposes one online CPU; affinity must report/accept only CPU 0.
+if guest_has_test cpu-affinity-test; then
+    for _mode in trap rewrite; do
+        expect_success "cpu-affinity-test-$_mode" \
+            "$KBOX" -S "$ROOTFS" --syscall-mode "$_mode" -- /opt/tests/cpu-affinity-test
+    done
+fi
 
 # P2 true CLONE_VM vfork exit path (trap runtime; KBOX_CLONE_VM=require
 # selects the raw host clone path, off keeps the COW+sync-back fallback).
