@@ -186,10 +186,26 @@ static void test_vpid_reap(void)
     ASSERT_EQ(kbox_vpid_count(&t), 1);
 }
 
+static void test_vpid_capacity(void)
+{
+    struct kbox_vpid_table t;
+
+    kbox_vpid_init(&t, 0);
+    for (int i = 1; i <= KBOX_VPID_MAX; i++) {
+        ASSERT_EQ(kbox_vpid_add(&t, 100000 + i, i, 0), 0);
+    }
+    ASSERT_EQ(kbox_vpid_count(&t), KBOX_VPID_MAX);
+    ASSERT_EQ(kbox_vpid_alloc(&t), 0);
+    ASSERT_EQ(kbox_vpid_remove_vpid(&t, 7), 0);
+    ASSERT_EQ(kbox_vpid_count(&t), KBOX_VPID_MAX - 1);
+    ASSERT_TRUE(kbox_vpid_alloc(&t) > 1);
+}
+
 void test_vpid_init(void)
 {
     TEST_REGISTER(test_vpid_table_basic);
     TEST_REGISTER(test_vpid_table_root);
     TEST_REGISTER(test_vpid_reap);
     TEST_REGISTER(test_vpid_elf_interp);
+    TEST_REGISTER(test_vpid_capacity);
 }

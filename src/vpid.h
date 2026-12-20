@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define KBOX_VPID_MAX 1024
+#define KBOX_VPID_MAX 4096
 #define KBOX_VPID_REAP_CACHE 64
 
 /* Private prctl() command range used by the guest vpid shim.  These values are

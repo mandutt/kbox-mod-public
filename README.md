@@ -42,11 +42,11 @@
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z102 기준)
+## 현재 상태 (z103 기준)
 
-- 커밋: `00004398ef9c` (`test: strengthen non-net coverage and harness determinism`), README status `00009ff0ea48`
-- 검증: WSL unit 10/10 (300/300) + WSL suite **63 passed, 0 failed, 42 skipped** + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **128 passed, 0 failed, 0 skipped** + proot 샌드박스 mixed soak NRUN=500/NKILL=300 PASS
-- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102)
+- 커밋: `000062b13abb` (`fix: raise virtual PID table capacity from 1024 to 4096`), README status `0000b8469c71`
+- 검증: WSL unit 301/301 (3회 연속) + WSL suite **63 passed, 0 failed, 42 skipped** + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **128 passed, 0 failed, 0 skipped** + proot 샌드박스 mixed soak NRUN=500/NKILL=300 PASS + soak NRUN=200/NKILL=100 PASS
+- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102), vPID 테이블 상한 1024→4096 + 용량 unit test (z103)
 - 참고: 잔여 keeper RSS 증가는 초기 LKL 페이지/버퍼 캐시 워밍업 후 plateau로 확인 (누수 아님)
 
 ## 빌드/사용
