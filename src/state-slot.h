@@ -71,6 +71,7 @@ struct kbox_state_slot {
     int vfork_parent_active;
     int vfork_cmd_w;
     int vfork_ack_r;
+    int vfork_softdirty;
     unsigned char vfork_stack_saved[4096];
     uint64_t vfork_stack_lo;
     size_t vfork_stack_len;

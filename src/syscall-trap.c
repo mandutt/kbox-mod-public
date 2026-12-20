@@ -89,6 +89,7 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define g_vfork_parent_active (kbox_state_slot_get()->vfork_parent_active)
 #define g_vfork_cmd_w (kbox_state_slot_get()->vfork_cmd_w)
 #define g_vfork_ack_r (kbox_state_slot_get()->vfork_ack_r)
+#define g_vfork_softdirty (kbox_state_slot_get()->vfork_softdirty)
 volatile int kbox_dispatch_alt_required;
 void *kbox_dispatch_alt_stack_top_v;
 
@@ -2747,8 +2748,52 @@ void kbox_guest_mm_capture_runtime(void)
     g_gmm_rt_ready = 1;
 }
 
+#define GMM_PAGEMAP_SOFT_DIRTY (1ULL << 55)
+
+static volatile unsigned char g_gmm_softdirty_probe_byte;
+
+static int gmm_softdirty_available(void)
+{
+    const char *v = getenv("KBOX_GMM_SOFTDIRTY");
+    long w;
+    int fd;
+    int pmfd;
+    uint64_t ent = 0;
+    uint64_t addr;
+    int64_t n;
+
+    if (v && strcmp(v, "0") == 0)
+        return 0;
+    fd = (int) gmm_host_syscall(
+        __NR_openat, (uint64_t) (intptr_t) AT_FDCWD,
+        (uint64_t) (uintptr_t) "/proc/self/clear_refs",
+        (uint64_t) O_WRONLY, 0, 0, 0);
+    if (fd < 0)
+        return 0;
+    w = gmm_host_syscall(__NR_write, (uint64_t) fd,
+                         (uint64_t) (uintptr_t) "4\n", 2, 0, 0, 0);
+    (void) gmm_host_syscall(__NR_close, (uint64_t) fd, 0, 0, 0, 0, 0);
+    if (w != 2)
+        return 0;
+    g_gmm_softdirty_probe_byte = 1;
+    pmfd = (int) gmm_host_syscall(
+        __NR_openat, (uint64_t) (intptr_t) AT_FDCWD,
+        (uint64_t) (uintptr_t) "/proc/self/pagemap",
+        (uint64_t) O_RDONLY, 0, 0, 0);
+    if (pmfd < 0)
+        return 0;
+    addr = (uint64_t) (uintptr_t) &g_gmm_softdirty_probe_byte;
+    n = gmm_host_syscall(__NR_pread64, (uint64_t) pmfd,
+                         (uint64_t) (uintptr_t) &ent, sizeof(ent),
+                         (addr >> 12) * 8ULL, 0, 0);
+    (void) gmm_host_syscall(__NR_close, (uint64_t) pmfd, 0, 0, 0, 0, 0);
+    return n == (int64_t) sizeof(ent) &&
+           (ent & GMM_PAGEMAP_SOFT_DIRTY) != 0;
+}
+
 static void gmm_snapshot_baseline(void)
 {
+    g_vfork_softdirty = gmm_softdirty_available();
     g_gmm_base_count = gmm_read_maps(g_gmm_base, KBOX_GMM_MAX);
 }
 
@@ -2764,6 +2809,9 @@ struct gmm_prof {
     uint64_t max_seg_len;
     uint64_t seg_count;
     uint64_t copy_seg_count;
+    uint64_t scanned_pages;
+    uint64_t dirty_pages;
+    int softdirty;
 };
 
 static uint64_t gmm_now_ns(void)
@@ -2824,6 +2872,12 @@ static void gmm_prof_dump(const struct gmm_prof *pf)
     gmm_prof_append_u64(buf, sizeof(buf), &off, pf->max_seg_len);
     gmm_prof_append(buf, sizeof(buf), &off, " max_start=");
     gmm_prof_append_u64(buf, sizeof(buf), &off, pf->max_seg_start);
+    gmm_prof_append(buf, sizeof(buf), &off, " softdirty=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, (uint64_t) pf->softdirty);
+    gmm_prof_append(buf, sizeof(buf), &off, " scanned=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->scanned_pages);
+    gmm_prof_append(buf, sizeof(buf), &off, " dirty=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->dirty_pages);
     gmm_prof_append(buf, sizeof(buf), &off, "\n");
     (void) gmm_host_syscall(__NR_write, 2, (uint64_t) (uintptr_t) buf,
                             (uint64_t) off, 0, 0, 0);
@@ -2858,6 +2912,80 @@ static void gmm_pwrite_range(int memfd, uint64_t addr, uint64_t len,
         addr += (uint64_t) n;
         len -= (uint64_t) n;
     }
+}
+
+static int gmm_pagemap_copy(int memfd, uint64_t addr, uint64_t len,
+                            struct gmm_prof *pf)
+{
+    if (pf)
+        pf->softdirty = g_vfork_softdirty;
+    if (!g_vfork_softdirty)
+        return -1;
+    int pmfd = (int) gmm_host_syscall(
+        __NR_openat, (uint64_t) (intptr_t) AT_FDCWD,
+        (uint64_t) (uintptr_t) "/proc/self/pagemap",
+        (uint64_t) O_RDONLY, 0, 0, 0);
+    if (pmfd < 0)
+        return -1;
+    uint64_t page_off = addr & 4095ULL;
+    uint64_t start = addr & ~4095ULL;
+    uint64_t end = addr + len;
+    uint64_t total = (end - start + 4095ULL) >> 12;
+    uint64_t ents[512];
+    uint64_t run_start = 0, run_end = 0;
+    int failed = 0;
+
+    for (uint64_t done = 0; done < total && !failed; ) {
+        uint64_t chunk = total - done > 512 ? 512 : total - done;
+        uint64_t vpn = (start >> 12) + done;
+        int64_t n = gmm_host_syscall(__NR_pread64, (uint64_t) pmfd,
+                                     (uint64_t) (uintptr_t) ents,
+                                     chunk * sizeof(ents[0]), vpn * 8ULL,
+                                     0, 0);
+        if (n != (int64_t) (chunk * sizeof(ents[0]))) {
+            failed = 1;
+            break;
+        }
+        for (uint64_t j = 0; j < chunk; j++) {
+            uint64_t pa = addr + ((done + j) << 12);
+            if (pa < addr + page_off)
+                pa = addr;
+            uint64_t pe = pa + 4096;
+            if (pe > end)
+                pe = end;
+            int dirty = (ents[j] & GMM_PAGEMAP_SOFT_DIRTY) != 0;
+            if (pf) {
+                pf->scanned_pages++;
+                if (dirty)
+                    pf->dirty_pages++;
+            }
+            if (dirty) {
+                if (run_start == 0) {
+                    run_start = pa;
+                    run_end = pe;
+                } else if (pa == run_end) {
+                    run_end = pe;
+                } else {
+                    gmm_pwrite_range(memfd, run_start, run_end - run_start, pf);
+                    run_start = pa;
+                    run_end = pe;
+                }
+            }
+        }
+        done += chunk;
+    }
+    if (run_start != 0)
+        gmm_pwrite_range(memfd, run_start, run_end - run_start, pf);
+    (void) gmm_host_syscall(__NR_close, (uint64_t) pmfd, 0, 0, 0, 0, 0);
+    return failed ? -1 : 0;
+}
+
+static void gmm_copy_range(int memfd, uint64_t addr, uint64_t len,
+                           struct gmm_prof *pf)
+{
+    if (gmm_pagemap_copy(memfd, addr, len, pf) == 0)
+        return;
+    gmm_pwrite_range(memfd, addr, len, pf);
 }
 
 static int gmm_send_cmd(int cmd_w, int ack_r, const struct kbox_gmm_cmd *c)
@@ -3086,7 +3214,7 @@ static int gmm_send_map_cur(int memfd, int cmd_w, int ack_r,
                     copy = (cs->prot & (PROT_READ | PROT_WRITE)) != 0;
             }
             if (copy)
-                gmm_pwrite_range(memfd, x, y - x, pf);
+                gmm_copy_range(memfd, x, y - x, pf);
             return 0;
         }
     }
@@ -3098,7 +3226,7 @@ static int gmm_send_map_cur(int memfd, int cmd_w, int ack_r,
     if (gmm_send_cmd(cmd_w, ack_r, &c) == 0) {
         copy = cs->prot != 0;
         if (copy)
-            gmm_pwrite_range(memfd, x, y - x, pf);
+            gmm_copy_range(memfd, x, y - x, pf);
     }
     return 0;
 }
@@ -3191,7 +3319,7 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
         int same_prot = bs->prot == cs->prot;
         if (same_meta && same_prot) {
             if (!cs->shared && (cs->prot & PROT_WRITE) != 0)
-                gmm_pwrite_range(memfd, x, y - x, &pf);
+                gmm_copy_range(memfd, x, y - x, &pf);
         } else if (same_meta) {
             struct kbox_gmm_cmd c;
             memset(&c, 0, sizeof(c));
@@ -3203,7 +3331,7 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
             if (!cs->shared &&
                 ((cs->prot | bs->prot) & PROT_WRITE) != 0 &&
                 (cs->prot & PROT_READ) != 0)
-                gmm_pwrite_range(memfd, x, y - x, &pf);
+                gmm_copy_range(memfd, x, y - x, &pf);
         } else {
             (void) gmm_send_map_cur(memfd, cmd_w, ack_r, cs, x, y, &pf);
         }
