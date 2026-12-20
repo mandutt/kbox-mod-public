@@ -214,6 +214,33 @@ static int recv_fd(int sock)
 
 /* KBOX_NOTIF_FLAG_CONTINUE from seccomp-defs.h */
 
+#ifndef ERESTARTSYS
+#define ERESTARTSYS 512
+#endif
+#ifndef ERESTARTNOINTR
+#define ERESTARTNOINTR 513
+#endif
+#ifndef ERESTARTNOHAND
+#define ERESTARTNOHAND 514
+#endif
+#ifndef ERESTART_RESTARTBLOCK
+#define ERESTART_RESTARTBLOCK 516
+#endif
+
+/* LKL uses the kernel-internal ERESTART* return codes.  They must never be
+ * returned to the guest through a seccomp user-notification: the host kernel
+ * treats -512..-516 as "restart this syscall" and re-enters the tracee via
+ * restart_syscall (nr 219), which kbox does not forward.  The guest then sees
+ * ENOSYS instead of the expected EINTR.  Convert them to EINTR because kbox's
+ * LKL call is not a host-kernel restartable syscall. */
+static int supervisor_response_error(int err)
+{
+    if (err == ERESTARTSYS || err == ERESTARTNOINTR ||
+        err == ERESTARTNOHAND || err == ERESTART_RESTARTBLOCK)
+        return EINTR;
+    return err;
+}
+
 static void build_response(struct kbox_seccomp_notif_resp *resp,
                            uint64_t id,
                            const struct kbox_dispatch *d)
@@ -236,7 +263,7 @@ static void build_response(struct kbox_seccomp_notif_resp *resp,
          *   error = -ENOENT (-2)  =>  tracee errno = 2 (ENOENT)
          * kbox_dispatch_errno stores positive values, so negate here.
          */
-        resp->error = d->error ? -d->error : 0;
+        resp->error = d->error ? -supervisor_response_error(d->error) : 0;
         break;
     }
 }

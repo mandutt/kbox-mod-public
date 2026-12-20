@@ -11173,6 +11173,15 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
         return kbox_dispatch_continue();
     }
 
+    /* If the host kernel ever re-enters the tracee via restart_syscall (for
+     * example after an interrupted CONTINUE syscall), fail with EINTR rather
+     * than the default unknown-syscall ENOSYS.  LKL-originated ERESTART*
+     * returns are converted to EINTR in the supervisor response path. */
+#ifdef __NR_restart_syscall
+    if (nr == __NR_restart_syscall)
+        return kbox_dispatch_errno(EINTR);
+#endif
+
     /* A guest forked from an in-process runtime (trap/rewrite) inherits kbox's
      * address space but none of its LKL kernel threads, so every LKL call from
      * here would block in arch/lkl/kernel/threads.c
