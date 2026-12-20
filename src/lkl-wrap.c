@@ -17,16 +17,24 @@
 #include "lkl-wrap.h"
 
 #define KBOX_SHARED_STACK_SIZE (1024UL * 1024UL)
-#define KBOX_SHARED_STACK_SLOTS 64UL
+#define KBOX_SHARED_STACK_SLOTS 256UL
 #define KBOX_SHARED_ARENA_HEADER 4096UL
 
+/* Process-shared stack slot ownership.  A slot is claimed by the first
+ * process that enters LKL after fork; the owner pid is released when the
+ * keeper reaps the guest, when a single-threaded guest exits, or lazily when
+ * the allocating process notices the owner pid is gone.  The old bump-only
+ * counter leaked one 1 MB slot per keeper request and exhausted the arena
+ * after 62 requests. */
 struct kbox_shared_stack_header {
-    volatile uint64_t next;
-    unsigned char pad[KBOX_SHARED_ARENA_HEADER - sizeof(uint64_t)];
+    volatile uint32_t owner[KBOX_SHARED_STACK_SLOTS];
+    unsigned char pad[KBOX_SHARED_ARENA_HEADER -
+                      sizeof(uint32_t) * KBOX_SHARED_STACK_SLOTS];
 };
 
 struct kbox_shared_stack_tls {
     pid_t pid;
+    int slot;
     void *top;
 };
 
@@ -142,6 +150,7 @@ static void kbox_shared_stack_atfork_child(void)
 {
     /* The child's main thread must not reuse the parent's shared stack. */
     g_lkl_stack_tls.pid = 0;
+    g_lkl_stack_tls.slot = 0;
     g_lkl_stack_tls.top = NULL;
 }
 
@@ -149,6 +158,9 @@ extern void lkl_m1_child_reset(void) __attribute__((weak));
 extern void lkl_m1_shared_preinit(void) __attribute__((weak));
 extern void lkl_m1_shmem_preinit(void) __attribute__((weak));
 extern void *lkl_m1_shmem_map_base(void *va) __attribute__((weak));
+extern void lkl_m1_retire_host_task(void) __attribute__((weak));
+extern void *lkl_m1_current_host_task(void) __attribute__((weak));
+extern void lkl_m1_retire_host_task_ptr(void *taskp) __attribute__((weak));
 
 int kbox_lkl_shared_prepare(void)
 {
@@ -175,7 +187,9 @@ int kbox_lkl_shared_prepare(void)
         return -1;
     }
     if (!lkl_m1_child_reset || !lkl_m1_shared_preinit ||
-        !lkl_m1_shmem_preinit || !lkl_m1_shmem_map_base) {
+        !lkl_m1_shmem_preinit || !lkl_m1_shmem_map_base ||
+        !lkl_m1_retire_host_task || !lkl_m1_current_host_task ||
+        !lkl_m1_retire_host_task_ptr) {
         fprintf(stderr,
                 "kbox: KBOX_SHARED_LKL requires the shared-LKL host "
                 "library (missing lkl_m1_* exports)\n");
@@ -190,7 +204,12 @@ int kbox_lkl_shared_prepare(void)
         NULL,
         KBOX_SHARED_ARENA_HEADER +
             KBOX_SHARED_STACK_SIZE * KBOX_SHARED_STACK_SLOTS,
-        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+            | MAP_NORESERVE
+#endif
+        , -1, 0);
     if (g_lkl_stack_arena == MAP_FAILED) {
         fprintf(stderr, "kbox: shared stack arena mmap failed: %s\n",
                 strerror(errno));
@@ -198,7 +217,9 @@ int kbox_lkl_shared_prepare(void)
         return -1;
     }
     g_lkl_stack_header = g_lkl_stack_arena;
-    __atomic_store_n(&g_lkl_stack_header->next, 0, __ATOMIC_RELEASE);
+    for (unsigned long si = 0; si < KBOX_SHARED_STACK_SLOTS; si++)
+        __atomic_store_n(&g_lkl_stack_header->owner[si], 0u,
+                         __ATOMIC_RELEASE);
 
     /* Process-shared guest-path record pool: shared-fork children keep their
      * own fd tables, but every path string lives in this pool so any process's
@@ -245,7 +266,6 @@ int kbox_lkl_shared_prepare(void)
 /* Shared-LKL: retire the calling thread's LKL host task before a raw host
  * exit_group/exit that would otherwise leave the task runnable in the shared
  * kernel scheduler (later __switch_to picks it and deadlocks). */
-extern void lkl_m1_retire_host_task(void) __attribute__((weak));
 static void *kbox_shared_stack_top(void);
 
 static long kbox_shared_retire_host_task_trampoline(void *arg)
@@ -270,8 +290,6 @@ void kbox_lkl_shared_retire_host_task(void)
     }
     (void) kbox_shared_retire_host_task_trampoline(NULL);
 }
-extern void *lkl_m1_current_host_task(void) __attribute__((weak));
-extern void lkl_m1_retire_host_task_ptr(void *taskp) __attribute__((weak));
 
 void *kbox_lkl_shared_current_host_task(void)
 {
@@ -323,6 +341,7 @@ void kbox_lkl_shared_child_reset(void)
     if (!g_lkl_shared_ready)
         return;
     g_lkl_stack_tls.pid = 0;
+    g_lkl_stack_tls.slot = 0;
     g_lkl_stack_tls.top = NULL;
     if (lkl_m1_child_reset)
         lkl_m1_child_reset();
@@ -384,32 +403,134 @@ int kbox_lkl_shared_path_journal_next(uint64_t *cursor,
     return 0;
 }
 
+static int kbox_shared_pid_alive(pid_t pid)
+{
+    char path[48];
+    char buf[256];
+    int fd;
+    int n;
+    char *rp;
+
+    if (pid <= 0)
+        return 0;
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int) pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    n = (int) read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    rp = strrchr(buf, ')');
+    if (rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X' || rp[2] == 'x'))
+        return 0;
+    return 1;
+}
+
+static void *kbox_shared_stack_slot_top(int slot)
+{
+    uintptr_t base = (uintptr_t) g_lkl_stack_arena + KBOX_SHARED_ARENA_HEADER;
+    uintptr_t top = base + (uintptr_t) (slot + 1) * KBOX_SHARED_STACK_SIZE;
+
+    return (void *) (top & ~(uintptr_t) 0xF);
+}
+
+static int kbox_shared_stack_alloc_slot(pid_t self)
+{
+    struct kbox_shared_stack_header *h = g_lkl_stack_header;
+
+    for (unsigned long i = 0; i < KBOX_SHARED_STACK_SLOTS; i++) {
+        uint32_t expect = 0;
+
+        if (__atomic_compare_exchange_n(&h->owner[i], &expect,
+                                        (uint32_t) self, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return (int) i;
+    }
+    /* Reclaim slots whose owning process or thread is gone (SIGKILLed
+     * keeper children are normally released explicitly; this catches guest
+     * forks/threads that died without reaching an exit hook). */
+    for (unsigned long i = 0; i < KBOX_SHARED_STACK_SLOTS; i++) {
+        uint32_t cur = __atomic_load_n(&h->owner[i], __ATOMIC_ACQUIRE);
+        uint32_t expect;
+
+        if (cur == 0 || kbox_shared_pid_alive((pid_t) cur))
+            continue;
+        expect = cur;
+        if (!__atomic_compare_exchange_n(&h->owner[i], &expect, 0, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        expect = 0;
+        if (__atomic_compare_exchange_n(&h->owner[i], &expect,
+                                        (uint32_t) self, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return (int) i;
+    }
+    return -1;
+}
+
 static void *kbox_shared_stack_top(void)
 {
     pid_t self;
-    uint64_t off;
-    uintptr_t top;
+    int slot;
 
-    if (!g_lkl_stack_tls.pid)
-        g_lkl_stack_tls.pid = getpid();
     if (g_lkl_stack_tls.top)
         return g_lkl_stack_tls.top;
     if (!g_lkl_stack_header)
         return NULL;
+    if (!g_lkl_stack_tls.pid)
+        g_lkl_stack_tls.pid = getpid();
     self = g_lkl_stack_tls.pid;
-    off = __atomic_fetch_add(&g_lkl_stack_header->next,
-                             KBOX_SHARED_STACK_SIZE, __ATOMIC_ACQ_REL);
-    if (off + KBOX_SHARED_STACK_SIZE >
-        KBOX_SHARED_STACK_SIZE * KBOX_SHARED_STACK_SLOTS) {
+    slot = kbox_shared_stack_alloc_slot(self);
+    if (slot < 0) {
         fprintf(stderr, "kbox: shared stack arena exhausted\n");
         return NULL;
     }
-    top = (uintptr_t) g_lkl_stack_arena + KBOX_SHARED_ARENA_HEADER + off +
-          KBOX_SHARED_STACK_SIZE;
-    top &= ~(uintptr_t) 0xF;
-    g_lkl_stack_tls.pid = self;
-    g_lkl_stack_tls.top = (void *) top;
+    g_lkl_stack_tls.slot = slot;
+    g_lkl_stack_tls.top = kbox_shared_stack_slot_top(slot);
     return g_lkl_stack_tls.top;
+}
+
+/* Return this process/thread's shared stack slice to the pool.  Call only
+ * when no further LKL call will run on it (single-threaded process exit, or
+ * the keeper server child after waiting for its guest). */
+void kbox_lkl_shared_release_stack(void)
+{
+    struct kbox_shared_stack_header *h = g_lkl_stack_header;
+
+    if (g_lkl_shared_ready && h && g_lkl_stack_tls.top &&
+        g_lkl_stack_tls.slot >= 0 &&
+        (unsigned long) g_lkl_stack_tls.slot < KBOX_SHARED_STACK_SLOTS) {
+        uint32_t expect = (uint32_t) g_lkl_stack_tls.pid;
+
+        (void) __atomic_compare_exchange_n(&h->owner[g_lkl_stack_tls.slot],
+                                           &expect, 0, 0,
+                                           __ATOMIC_ACQ_REL,
+                                           __ATOMIC_RELAXED);
+    }
+    g_lkl_stack_tls.pid = 0;
+    g_lkl_stack_tls.slot = 0;
+    g_lkl_stack_tls.top = NULL;
+}
+
+/* Release every slice owned by @pid (keeper reaped its request guest, so all
+ * its threads are gone). */
+int kbox_lkl_shared_release_stack_pid(pid_t pid)
+{
+    struct kbox_shared_stack_header *h = g_lkl_stack_header;
+    int freed = 0;
+
+    if (!g_lkl_shared_ready || !h || pid <= 0)
+        return 0;
+    for (unsigned long i = 0; i < KBOX_SHARED_STACK_SLOTS; i++) {
+        uint32_t expect = (uint32_t) pid;
+
+        if (__atomic_compare_exchange_n(&h->owner[i], &expect, 0, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            freed++;
+    }
+    return freed;
 }
 
 long lkl_syscall6(long nr, long a1, long a2, long a3, long a4, long a5,

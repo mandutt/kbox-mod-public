@@ -1347,6 +1347,8 @@ static int wait_for_pending_dispatch(struct kbox_syscall_trap_runtime *runtime)
 __attribute__((noreturn)) static void trap_host_exit_group(int status)
 {
     kbox_shared_guest_exit_prepare();
+    if (!kbox_syscall_trap_threads_active())
+        kbox_lkl_shared_release_stack();
     (void) kbox_syscall_trap_host_exit_group_now(status);
     __builtin_unreachable();
 }
@@ -3150,6 +3152,10 @@ __attribute__((weak)) void kbox_lkl_shared_retire_host_task(void)
 {
 }
 
+__attribute__((weak)) void kbox_lkl_shared_release_stack(void)
+{
+}
+
 /* Shared keeper guests run LKL on their own host thread; retire that host
  * task before the raw host exit that bypasses TLS destructors. */
 void kbox_shared_guest_exit_prepare(void)
@@ -3169,6 +3175,8 @@ void kbox_shared_guest_exit_prepare(void)
 void kbox_syscall_trap_vfork_child_exit_group(int status)
 {
     kbox_shared_guest_exit_prepare();
+    if (!kbox_syscall_trap_threads_active())
+        kbox_lkl_shared_release_stack();
     kbox_syscall_trap_vfork_child_sync();
     (void) kbox_syscall_trap_host_exit_group_now(status);
     __builtin_unreachable();
@@ -3435,6 +3443,8 @@ static int64_t host_syscall(const ucontext_t *uc)
             kbox_syscall_trap_vfork_child_exit_group(
                 (int) uc->uc_mcontext.gregs[REG_RDI]);
         }
+        if (!kbox_syscall_trap_threads_active())
+            kbox_lkl_shared_release_stack();
         return kbox_syscall_trap_host_exit_group_now(
             (int) uc->uc_mcontext.gregs[REG_RDI]);
     }
@@ -3451,6 +3461,7 @@ static int64_t host_syscall(const ucontext_t *uc)
                 __NR_exit, (uint64_t) uc->uc_mcontext.gregs[REG_RDI], 0, 0, 0,
                 0, 0);
         }
+        kbox_lkl_shared_release_stack();
         return kbox_syscall_trap_host_exit_group_now(
             (int) uc->uc_mcontext.gregs[REG_RDI]);
     }

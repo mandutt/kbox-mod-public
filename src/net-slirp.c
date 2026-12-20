@@ -40,6 +40,7 @@
 /* minislirp headers */
 /* cppcheck-suppress missingInclude */
 #include "libslirp.h"
+#include "kbox/lkl-netns-ioctl.h"
 #include "lkl-wrap.h"
 #include "net.h"
 
@@ -1511,7 +1512,8 @@ int kbox_net_recover_slot(int slot, const struct kbox_sysnrs *sysnrs)
         return -1;
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "eth%d", lkl_netdev_id);
-    ret = kbox_lkl_ioctl(sysnrs, sock, 0x89fdL, (long) &ifr);
+    ret = kbox_lkl_ioctl(sysnrs, sock, KBOX_LKL_IOCTL_NETNS_RECLAIM,
+                         (long) &ifr);
     fprintf(stderr, "kbox: recover[%d]: move %s to init_net ret=%ld\n", slot,
             ifr.ifr_name, ret);
     kbox_lkl_close(sysnrs, sock);
@@ -1536,7 +1538,8 @@ int kbox_net_leave_isolated_slot(void)
         return -1;
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "eth%d", lkl_netdev_id);
-    ret = kbox_lkl_ioctl(net_sysnrs, sock, 0x89feL, (long) &ifr);
+    ret = kbox_lkl_ioctl(net_sysnrs, sock, KBOX_LKL_IOCTL_NETNS_RELEASE,
+                         (long) &ifr);
     fprintf(stderr, "kbox: leave[%d]: move %s to init_net ret=%ld\n", slot,
             ifr.ifr_name, ret);
     kbox_lkl_close(net_sysnrs, sock);
@@ -1560,11 +1563,13 @@ int kbox_net_attach_slot_current_ns(int slot, const struct kbox_sysnrs *sysnrs)
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "eth%d", lkl_netdev_id);
-    long hret = kbox_lkl_ioctl(sysnrs, sock, 0x89fdL, (long) &ifr);
+    long hret = kbox_lkl_ioctl(sysnrs, sock, KBOX_LKL_IOCTL_NETNS_RECLAIM,
+                               (long) &ifr);
     fprintf(stderr, "kbox: attach[%d]: recover %s ret=%ld\n", slot, ifr.ifr_name, hret); fflush(stderr);
     if (hret < 0) { kbox_lkl_close(sysnrs, sock); return -1; }
     fprintf(stderr, "kbox: attach[%d]: move ioctl %s start\n", slot, ifr.ifr_name); fflush(stderr);
-    long ret = kbox_lkl_ioctl(sysnrs, sock, 0x89ffL, (long) &ifr);
+    long ret = kbox_lkl_ioctl(sysnrs, sock, KBOX_LKL_IOCTL_NETNS_ATTACH,
+                              (long) &ifr);
     fprintf(stderr, "kbox: attach[%d]: move ret=%ld\n", slot, ret); fflush(stderr);
     if (ret < 0) {
         fprintf(stderr, "kbox: net: move %s to netns failed: %ld\n", ifr.ifr_name, ret);

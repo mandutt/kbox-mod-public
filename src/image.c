@@ -1685,6 +1685,11 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                         }
                         pid_t cp = fork();
                         if (cp == 0) {
+                            /* Reset inherited M1 TLS identity/task pointer: this
+                             * server child calls LKL (recover/retire) on the
+                             * killed-isolated path and must not reuse the
+                             * keeper main thread's host task record. */
+                            kbox_lkl_shared_child_reset();
                             for (int k = 0; k < 3; k++)
                                 if (sfds[k] >= 0) (void) dup2(sfds[k], k);
                             for (int k = 0; k < 3; k++)
@@ -1791,6 +1796,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                             pid_t gp = fork();
                             if (gp == 0) {
                                 int crc = kbox_run_image(&ca);
+                                kbox_lkl_shared_release_stack();
                                 _exit(crc < 0 ? 1 : crc);
                             }
                             int st = 0, gone = 0;
@@ -1832,15 +1838,27 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                     dead_task = __atomic_exchange_n(
                                         &g_net_slot_state->host_task[iso_slot], NULL,
                                         __ATOMIC_ACQ_REL);
+                                /* Always move the slot netdev back to init_net.
+                                 * Normally the guest's leave hook already did it
+                                 * (0x89fd returns 0 when the dev is already in
+                                 * init_net); this also covers guests that drop
+                                 * privileges before exit, where the leave ioctl
+                                 * is denied by the LKL capability guard. */
+                                (void) kbox_net_recover_slot(iso_slot, sysnrs);
                                 if (gp_killed || WIFSIGNALED(st)) {
-                                    (void) kbox_net_recover_slot(iso_slot, sysnrs);
                                     if (dead_task)
                                         (void) kbox_lkl_shared_retire_task_ptr(dead_task);
-                                    kbox_lkl_shared_retire_host_task();
                                 }
+                                kbox_lkl_shared_retire_host_task();
                                 kbox_net_slot_release(iso_slot);
                             }
                             if (!gone) (void) write(cfd, &code, sizeof(code));
+                            /* The request guest is reaped: its shared LKL
+                             * stack slices are no longer referenced, and this
+                             * server child's own slice (recover/retire path)
+                             * is released before exit too. */
+                            kbox_lkl_shared_release_stack_pid(gp);
+                            kbox_lkl_shared_release_stack();
                             _exit(code);
                         }
                         for (int k = 0; k < 3; k++) if (sfds[k] >= 0) close(sfds[k]);
@@ -2923,6 +2941,7 @@ keeper_booted:
             extern int kbox_net_leave_isolated_slot(void);
             (void) kbox_net_leave_isolated_slot();
             kbox_lkl_shared_retire_host_task();
+            kbox_lkl_shared_release_stack();
         }
         if (vpid_interp_fd >= 0)
             close(vpid_interp_fd);

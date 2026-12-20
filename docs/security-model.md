@@ -15,6 +15,15 @@ pseudo-filesystems (`/proc`, `/sys`, `/dev`) remain governed by the host
 kernel and BPF policy. W^X enforcement prevents simultaneous
 `PROT_WRITE|PROT_EXEC` in guest memory.
 
+Custom LKL netns ioctls (`SIOCDEVPRIVATE+13..15`: netdev attach, release,
+and reclaim for per-client network namespaces) are a keeper-private ABI and
+not part of the guest syscall surface. The dispatcher rejects these commands
+with `EPERM` for every guest fd before fd classification, and the LKL
+handlers additionally require `CAP_NET_ADMIN` in the initial user namespace.
+Guest root also holds capabilities in the initial user namespace, so the
+dispatcher rejection is the guest-facing boundary; the LKL check is
+defense-in-depth for other call paths.
+
 However, seccomp filtering is a [building block for sandboxes, not a
 sandbox itself](https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html).
 kbox runs LKL and the supervisor in the same address space as the guest

@@ -463,6 +463,17 @@ if "$KBOX" -S "$ROOTFS" --net -- /bin/true 2> /dev/null; then
         fi
     done
 
+    if guest_has_test "net-ioctl-guard-test"; then
+        for _mode in seccomp trap rewrite; do
+            expect_output "net-ioctl-guard-test-$_mode" "PASS: net_ioctl_guard" \
+                "$KBOX" -S "$ROOTFS" --net --syscall-mode "$_mode" \
+                -- /opt/tests/net-ioctl-guard-test
+        done
+    else
+        printf "  %-40s ${YELLOW}SKIP${NC} (not in rootfs)\n" "net-ioctl-guard-test"
+        SKIP=$((SKIP + 1))
+    fi
+
     expect_output "net-ping-gateway" "bytes from" \
         "$KBOX" -S "$ROOTFS" --net -- /bin/sh -c "ping -c 1 -W 3 10.0.2.2"
 

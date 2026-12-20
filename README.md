@@ -19,7 +19,7 @@
 
 3. **client별 격리 뷰**
    - client별 bind mount: `unshare(CLONE_NEWNS)` 기반 mount namespace
-   - client별 network 격리: boot-time SLIRP netdev pool + LKL custom ioctl(`0x89ff`/`0x89fe`/`0x89fd`)
+   - client별 network 격리: boot-time SLIRP netdev pool + LKL keeper-private custom ioctl(`0x89ff`/`0x89fe`/`0x89fd`)로 client netns에 netdev를 attach/recover (guest ioctl 직접 호출은 EPERM)
    - 동시 네트워크 client와 isolated netns client 병렬 실행
 
 4. **신뢰성/복구**
@@ -38,15 +38,15 @@
 | 네트워크 | 고정 SLIRP/netdev 중심 | boot-time netdev pool + per-client isolated netns + shared netns |
 | 동시 네트워크 | — | 동시 client 병렬 처리 |
 | LKL namespace | 기본 제한 | NAMESPACES/USER_NS/NET_NS/UTS_NS/PID_NS 활성화 및 userns id_map/netns move 패치 |
-| LKL custom ioctl | 없음 | `0x89ff` init_net→client netns, `0x89fe` client→init_net, `0x89fd` any-netns→init_net 회수 |
+| LKL custom ioctl | 없음 | keeper-private ABI: `0x89ff` init_net→client netns, `0x89fe` client→init_net, `0x89fd` any-netns→init_net 회수; guest ioctl은 EPERM |
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z96 기준)
+## 현재 상태 (z99 기준)
 
-- 커밋: `0000609e536b2c92ef555896d9bb33127e6c8d94` (`fix: retire killed isolated guest LKL host tasks from keeper`)
-- 검증: WSL unit/integration + proot 샌드박스 acceptance suite **123 passed, 0 failed, 0 skipped**
-- 네트워크 동시성/격리, SIGKILL slot 복구, host task retire, helper socket cleanup 검증 완료
+- 커밋: `000085cef31e` (`fix: block keeper-private netns ioctls from guest ioctl`), README status `0000ec8ca4a7`
+- 검증: WSL unit 300/300 + WSL/proot 샌드박스 soak kill 60/100/300 PASS + proot 샌드박스 acceptance suite **126 passed, 0 failed, 0 skipped**
+- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99)
 
 ## 빌드/사용
 
@@ -67,7 +67,7 @@
 - true `CLONE_VM` vfork 미구현(COW fork + ELF writable 영역 동기화)
 - 외부 SIGKILL fork-window FD 상속 등 일부 엣지 케이스
 - proot 기반 제약 환경의 플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
-- WSL suite 일부 `exit=139`는 WSL 환경 flake이며 proot 샌드박스 suite 123/0/0을 기준으로 검증
+- WSL suite 일부 `exit=139`는 WSL 환경 flake이며 proot 샌드박스 suite 126/0/0을 기준으로 검증
 
 ## 라이선스
 

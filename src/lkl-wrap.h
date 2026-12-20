@@ -53,6 +53,8 @@ void kbox_lkl_shared_child_reset(void);
 void kbox_lkl_shared_retire_host_task(void);
 void *kbox_lkl_shared_current_host_task(void);
 int kbox_lkl_shared_retire_task_ptr(void *task);
+void kbox_lkl_shared_release_stack(void);
+int kbox_lkl_shared_release_stack_pid(pid_t pid);
 int kbox_lkl_shared_map_kernel(void);
 #define KBOX_DISPATCH_ALT_STACK_SIZE (2UL * 1024UL * 1024UL)
 extern volatile int kbox_dispatch_alt_required;

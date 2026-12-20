@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "dispatch-internal.h"
+#include "kbox/lkl-netns-ioctl.h"
 #include "kbox/path.h"
 
 struct kbox_dispatch forward_clock_gettime(
@@ -1757,6 +1758,15 @@ struct kbox_dispatch forward_ioctl(const struct kbox_syscall_request *req,
      * and truncates it.  Sign-extended commands with the high bit set (e.g.
      * TIOCGPTN 0x80045430) must be normalized before switch/comparison. */
     long cmd = (long) (uint32_t) to_c_long_arg(kbox_syscall_request_arg(req, 1));
+
+    /* Keeper-private LKL netns ioctls (SIOCDEVPRIVATE+13..15) are never a
+     * guest ABI.  Reject them with EPERM for every tracked fd before fd
+     * classification, instead of relying on host ENOTTY or LKL defaults. */
+    if (cmd == KBOX_LKL_IOCTL_NETNS_RECLAIM ||
+        cmd == KBOX_LKL_IOCTL_NETNS_RELEASE ||
+        cmd == KBOX_LKL_IOCTL_NETNS_ATTACH)
+        return kbox_dispatch_errno(EPERM);
+
     long lkl_fd = kbox_fd_table_get_lkl(ctx->fd_table, fd);
 
     if (lkl_fd == KBOX_LKL_FD_SHADOW_ONLY) {
