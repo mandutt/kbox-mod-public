@@ -65,6 +65,7 @@
 ## 남은 한계
 
 - LKL SMP 미지원(단일 CPU/BKL 모델, dispatch 직렬화)
+- z119 thread-filter audit: shared-LKL에서 guest는 filtered 단일 thread, keeper/guard는 별도 프로세스로 unfiltered; non-shared trap/rewrite는 같은 mm에 runtime-less LKL helper threads 포함. trap/rewrite는 in-process 모델상 적대적 guest의 host mm 변조까지 격리하지 않으며 강한 격리는 seccomp supervisor가 담당. `KBOX_TSYNC=1`은 helper thread에도 filter를 씌우지만 runtime-less SIGSYS handler가 host_syscall로 처리하므로 근본 해결책은 아니다.
 - true `CLONE_VM` P2(trap/rewrite)는 vfork exit까지 구현했으나 in-process runtime의 vfork child exec는 ENOTSUP(COW+sync-back fallback 유지). P3/P4에서 exec-capable shared-LKL은 supervisor-VM(memfd execveat handoff, default auto)로 지원한다. trap/rewrite `KBOX_CLONE_VM` default는 off이며 exit-only `auto|require` opt-in이다.
 - guest `SA_ONSTACK` 신호 핸들러는 z106/z107 trampoline/restorer 가상화로 guest altstack에서 실행됨. 비동기 신호와 dispatch 중 동기 self-signal(trap: block+`rt_sigreturn` defer, rewrite: `fs_leave` deferred 전달 + shadow sigmask) 모두 guest stack/FS에서 guest handler가 실행됨(z108 depth-8 동일/교대 signal 중첩 검증, x86_64 trampoline)
 - 외부 SIGKILL fork-window FD 상속은 default auto ptrace + pending-parent early child stop fallback으로 보강됨(z110). 단, 상위 tracer/권한 문제로 `PTRACE_SEIZE`가 불가능해 legacy fork-watch로 fallback된 환경에서는 종전 타이밍 한계가 남음
