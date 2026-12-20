@@ -181,6 +181,7 @@ void kbox_syscall_trap_child_reset(void)
         for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
             __atomic_store_n(&trap_threads[i].tid, 0, __ATOMIC_RELEASE);
             trap_threads[i].runtime = NULL;
+            trap_threads[i].guest_altstack_valid = 0;
         }
         return;
     }
@@ -197,6 +198,7 @@ void kbox_syscall_trap_child_reset(void)
         trap_threads[i].emulated_sigmask = (sigset_t) {0};
         trap_threads[i].sigmask_state = KBOX_TRAP_SIGMASK_UNTRACKED;
         trap_threads[i].signal_state = KBOX_TRAP_SIGNAL_IDLE;
+        trap_threads[i].guest_altstack_valid = 0;
     }
     *cur = saved;
     cur->tid = tid;
@@ -363,6 +365,9 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
     slot->host_fs_base = 0;
     slot->guest_fs_base = 0;
     slot->slot_index = (int) (slot - trap_threads);
+    slot->guest_altstack_valid = 0;
+    memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
+    slot->guest_altstack.ss_flags = SS_DISABLE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     runtime->thread_state = slot;
     return 0;
@@ -395,6 +400,14 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
     slot->host_fs_base = host_fs;
     slot->guest_fs_base = guest_fs;
     slot->slot_index = (int) (slot - trap_threads);
+    if (runtime->thread_state) {
+        slot->guest_altstack = runtime->thread_state->guest_altstack;
+        slot->guest_altstack_valid = runtime->thread_state->guest_altstack_valid;
+    } else {
+        slot->guest_altstack_valid = 0;
+        memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
+        slot->guest_altstack.ss_flags = SS_DISABLE;
+    }
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     if (!runtime->thread_state)
         runtime->thread_state = slot;
@@ -3037,6 +3050,68 @@ void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th)
             th->alt_stack_top = (char *) base + KBOX_TRAP_ALT_STACK_SIZE;
         }
     }
+}
+
+static stack_t g_fallback_guest_altstack;
+static int g_fallback_guest_altstack_valid;
+
+static void trap_guest_altstack_disabled(stack_t *ss)
+{
+    memset(ss, 0, sizeof(*ss));
+    ss->ss_flags = SS_DISABLE;
+}
+
+int kbox_syscall_trap_get_altstack(void *out)
+{
+    struct kbox_trap_thread_state *th = trap_thread_from_override_or_tid();
+    stack_t *src = NULL;
+    int valid = 0;
+
+    if (!out)
+        return -1;
+    if (th) {
+        src = &th->guest_altstack;
+        valid = th->guest_altstack_valid;
+    } else {
+        struct kbox_syscall_trap_runtime *rt = load_active_trap_runtime();
+        if (rt && rt->thread_state) {
+            src = &rt->thread_state->guest_altstack;
+            valid = rt->thread_state->guest_altstack_valid;
+        } else {
+            src = &g_fallback_guest_altstack;
+            valid = g_fallback_guest_altstack_valid;
+        }
+    }
+    if (valid)
+        memcpy(out, src, sizeof(stack_t));
+    else
+        trap_guest_altstack_disabled((stack_t *) out);
+    return 0;
+}
+
+int kbox_syscall_trap_set_altstack(const void *in)
+{
+    struct kbox_trap_thread_state *th = trap_thread_from_override_or_tid();
+
+    if (!in)
+        return -1;
+    if (th) {
+        memcpy(&th->guest_altstack, in, sizeof(th->guest_altstack));
+        th->guest_altstack_valid = 1;
+        return 0;
+    }
+    {
+        struct kbox_syscall_trap_runtime *rt = load_active_trap_runtime();
+        if (rt && rt->thread_state) {
+            memcpy(&rt->thread_state->guest_altstack, in,
+                   sizeof(rt->thread_state->guest_altstack));
+            rt->thread_state->guest_altstack_valid = 1;
+            return 0;
+        }
+    }
+    memcpy(&g_fallback_guest_altstack, in, sizeof(g_fallback_guest_altstack));
+    g_fallback_guest_altstack_valid = 1;
+    return 0;
 }
 
 static int kbox_guest_addr_is_code(uint64_t addr)

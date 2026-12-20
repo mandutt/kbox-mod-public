@@ -478,7 +478,6 @@ static void emit_host_fast_allow_list(struct kbox_sock_filter *filter,
         h->munlock,
         h->mlockall,
         h->munlockall,
-        h->rt_sigaltstack,
         h->clock_gettime,
         h->clock_getres,
         h->gettimeofday,
@@ -487,10 +486,14 @@ static void emit_host_fast_allow_list(struct kbox_sock_filter *filter,
         emit_host_fast_allow(filter, idx, nrs[i]);
     /* Trap/rewrite dispatch must emulate rt_sigprocmask so the guest cannot
      * block kbox's reserved SIGSYS (musl fork blocks every signal around the
-     * raw fork syscall; a blocked SIGSYS is fatal).  Seccomp mode can keep
-     * the native fast path. */
-    if (!trap_style)
+     * raw fork syscall; a blocked SIGSYS is fatal), and must emulate
+     * rt_sigaltstack so guest calls cannot replace the per-thread alt stack
+     * kbox uses for SIGSYS frames (SA_ONSTACK).  Seccomp mode can keep the
+     * native fast paths. */
+    if (!trap_style) {
         emit_host_fast_allow(filter, idx, h->rt_sigprocmask);
+        emit_host_fast_allow(filter, idx, h->rt_sigaltstack);
+    }
 }
 
 static int install_seccomp_filter(

@@ -68,6 +68,11 @@ struct kbox_trap_thread_state {
     sigset_t emulated_pending;
     sigset_t emulated_sigmask;
     enum kbox_trap_sigmask_state sigmask_state;
+    /* Guest-visible sigaltstack.  Never installed into the host kernel: the
+     * runtime reserves the real per-thread alt stack for its own SIGSYS
+     * frames (SA_ONSTACK). */
+    stack_t guest_altstack;
+    int guest_altstack_valid;
 };
 
 /* Shared-LKL guest threads: serialize in-process dispatch and lazily bind
@@ -81,6 +86,8 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th);
 void *kbox_syscall_trap_thread_clone_trampoline(void);
 void kbox_syscall_trap_thread_arm_trampoline(void *tramp, uint64_t target);
+int kbox_syscall_trap_get_altstack(void *out);
+int kbox_syscall_trap_set_altstack(const void *in);
 
 struct kbox_syscall_trap_runtime {
     struct kbox_supervisor_ctx *ctx;

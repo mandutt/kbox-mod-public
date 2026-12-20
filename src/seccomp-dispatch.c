@@ -273,6 +273,56 @@ static struct kbox_dispatch emulate_trap_rt_sigpending(
     return kbox_dispatch_value(0);
 }
 
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
+
+/* Guest-visible sigaltstack for the in-process trap/rewrite runtimes.  The
+ * host kernel's real alt stack for the thread is reserved by kbox for its own
+ * SIGSYS frames (SA_ONSTACK), so guest sigaltstack must not reach it. */
+static struct kbox_dispatch emulate_trap_rt_sigaltstack(
+    const struct kbox_syscall_request *req,
+    struct kbox_supervisor_ctx *ctx)
+{
+    uint64_t new_ptr = kbox_syscall_request_arg(req, 0);
+    uint64_t old_ptr = kbox_syscall_request_arg(req, 1);
+    stack_t current;
+    stack_t next;
+    int rc;
+
+    if (kbox_syscall_trap_get_altstack(&current) < 0)
+        return kbox_dispatch_errno(EIO);
+
+    if (new_ptr != 0) {
+        rc = guest_mem_read(ctx, kbox_syscall_request_pid(req), new_ptr,
+                            &next, sizeof(next));
+        if (rc < 0)
+            return kbox_dispatch_errno(-rc);
+        if (next.ss_flags & ~(SS_ONSTACK | SS_DISABLE | (int) SS_AUTODISARM))
+            return kbox_dispatch_errno(EINVAL);
+        if (next.ss_flags & SS_DISABLE) {
+            memset(&next, 0, sizeof(next));
+            next.ss_flags = SS_DISABLE;
+        } else {
+            /* The kernel accepts SS_ONSTACK in the input flags and clears it
+             * in the stored stack; match that behaviour. */
+            next.ss_flags &= ~SS_ONSTACK;
+            if (next.ss_size < 2048)
+                return kbox_dispatch_errno(ENOMEM);
+        }
+    }
+
+    if (old_ptr != 0) {
+        rc = guest_mem_write(ctx, kbox_syscall_request_pid(req), old_ptr,
+                             &current, sizeof(current));
+        if (rc < 0)
+            return kbox_dispatch_errno(-rc);
+    }
+    if (new_ptr != 0 && kbox_syscall_trap_set_altstack(&next) < 0)
+        return kbox_dispatch_errno(EIO);
+    return kbox_dispatch_value(0);
+}
+
 struct kbox_fd_inject_ops {
     int (*addfd)(const struct kbox_supervisor_ctx *ctx,
                  uint64_t cookie,
@@ -7775,8 +7825,7 @@ int kbox_dispatch_try_local_fast_path(const struct kbox_host_nrs *h,
         nr == h->set_tid_address || nr == h->set_robust_list ||
         nr == h->mremap || nr == h->membarrier ||
         nr == h->madvise || nr == h->wait4 || nr == h->waitid ||
-        nr == h->rt_sigreturn ||
-        nr == h->rt_sigaltstack || nr == h->setitimer || nr == h->getitimer ||
+        nr == h->rt_sigreturn || nr == h->setitimer || nr == h->getitimer ||
         nr == h->setpgid || nr == h->getpgid || nr == h->getsid ||
         nr == h->setsid ||
         nr == h->sched_yield || nr == h->sched_setparam ||
@@ -10479,7 +10528,7 @@ static struct kbox_dispatch forward_signalfd4(
 /* clang-format off */
 #define DISPATCH_CONTINUE_TABLE(_)                                             \
     _(setpgid) _(getpgid) _(getsid) _(setsid) _(brk) _(wait4) _(waitid)        \
-    _(exit) _(exit_group) _(rt_sigreturn) _(rt_sigaltstack) _(setitimer)       \
+    _(exit) _(exit_group) _(rt_sigreturn) _(setitimer)       \
     _(getitimer) _(set_tid_address) _(set_robust_list) _(futex) _(rseq)        \
     _(membarrier) _(madvise) _(getrlimit) _(getrusage)        \
     /* Scheduling. */                                                          \
@@ -10868,6 +10917,12 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
         return kbox_dispatch_continue();
     DISPATCH_CONTINUE_TABLE(_)
 #undef _
+
+    if (nr == h->rt_sigaltstack) {
+        if (request_uses_trap_signals(req))
+            return emulate_trap_rt_sigaltstack(req, ctx);
+        return kbox_dispatch_continue();
+    }
 
     /* A guest forked from an in-process runtime (trap/rewrite) inherits kbox's
      * address space but none of its LKL kernel threads, so every LKL call from
