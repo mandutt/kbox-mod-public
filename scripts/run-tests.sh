@@ -436,7 +436,7 @@ for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-loc
 done
 
 # P3 supervisor-VM shared-LKL vfork/exec handoff (static guest vpid interp).
-for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test clone-vfork-test vfork-test posix-spawn-test posix-spawn-actions-test exec-shared-test exec-replace-test exec-script-test exec-cloexec-test shebang-test shebang-args-test shebang-multi-test shebang-path-test; do
+for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test clone-vfork-test vfork-test vfork-exec-fail-test posix-spawn-test posix-spawn-actions-test exec-shared-test exec-replace-test exec-script-test exec-cloexec-test shebang-test shebang-args-test shebang-multi-test shebang-path-test; do
     if guest_has_test "$_t"; then
         expect_success "$_t-supervisor-vm" \
             env KBOX_SHARED_LKL=1 KBOX_SUPERVISOR_VM=require \
