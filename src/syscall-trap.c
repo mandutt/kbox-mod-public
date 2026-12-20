@@ -60,6 +60,7 @@
 #include "lkl-wrap.h"
 #include "loader-launch.h"
 #include "procmem.h"
+#include "state-slot.h"
 #include "syscall-trap.h"
 
 /* Supervisor-owned per-tid trap state.  The fixed table lives in kbox's
@@ -70,11 +71,23 @@ static struct kbox_trap_thread_state trap_threads[KBOX_TRAP_MAX_THREADS];
 static void *trap_alt_stacks_mem;
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th);
 static struct kbox_trap_thread_state *current_dispatch_thread;
-static struct kbox_syscall_trap_runtime *active_trap_runtime_global;
-static volatile int trap_stranded_threads;
-static volatile int trap_dispatch_gate_owner;
-static volatile int trap_dispatch_gate_depth;
-static volatile int trap_alt_stack_busy;
+#define active_trap_runtime_global (kbox_state_slot_get()->active_trap_runtime)
+#define trap_stranded_threads (kbox_state_slot_get()->trap_stranded_threads)
+#define trap_dispatch_gate_owner (kbox_state_slot_get()->trap_dispatch_gate_owner)
+#define trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
+#define trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
+#define g_fallback_guest_altstack (kbox_state_slot_get()->fallback_guest_altstack)
+#define g_fallback_guest_altstack_valid (kbox_state_slot_get()->fallback_guest_altstack_valid)
+#define g_fallback_guest_altstack_on_stack (kbox_state_slot_get()->fallback_guest_altstack_on_stack)
+#define g_vfork_stack_saved (kbox_state_slot_get()->vfork_stack_saved)
+#define g_vfork_stack_lo (kbox_state_slot_get()->vfork_stack_lo)
+#define g_vfork_stack_len (kbox_state_slot_get()->vfork_stack_len)
+#define g_vfork_fd_sock_w (kbox_state_slot_get()->vfork_fd_sock_w)
+#define g_vfork_notify_wfd (kbox_state_slot_get()->vfork_notify_wfd)
+#define g_vfork_parent_mem_fd (kbox_state_slot_get()->vfork_parent_mem_fd)
+#define g_vfork_parent_active (kbox_state_slot_get()->vfork_parent_active)
+#define g_vfork_cmd_w (kbox_state_slot_get()->vfork_cmd_w)
+#define g_vfork_ack_r (kbox_state_slot_get()->vfork_ack_r)
 volatile int kbox_dispatch_alt_required;
 void *kbox_dispatch_alt_stack_top_v;
 
@@ -161,6 +174,17 @@ int kbox_syscall_trap_threads_active(void)
  * thread's slot, rebind it to the child tid, and clear the gate. */
 void kbox_syscall_trap_child_reset(void)
 {
+    /* P1: bind the forked child to its own cloned per-process state slot.
+     * In the COW fork path this is a private copy; in the future host
+     * CLONE_VM bootstrap the same clone gives the shared-mm child an
+     * isolated slot instead of mutating the parent's struct fields. */
+    {
+        struct kbox_state_slot *parent_slot = kbox_state_slot_current();
+        struct kbox_state_slot *child_slot =
+            kbox_state_slot_clone(parent_slot, trap_raw_gettid());
+        if (child_slot)
+            kbox_state_slot_set_current(child_slot);
+    }
     struct kbox_trap_thread_state *cur =
         __atomic_load_n(&current_dispatch_thread, __ATOMIC_ACQUIRE);
     struct kbox_syscall_trap_runtime *rt = cur ? cur->runtime : NULL;
@@ -2768,7 +2792,6 @@ static int gmm_send_cmd(int cmd_w, int ack_r, const struct kbox_gmm_cmd *c)
     }
 }
 
-static int g_vfork_fd_sock_w = -1;
 
 static int gmm_send_fd(int sock, int fd)
 {
@@ -3122,9 +3145,6 @@ void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th)
     }
 }
 
-static stack_t g_fallback_guest_altstack;
-static int g_fallback_guest_altstack_valid;
-static int g_fallback_guest_altstack_on_stack;
 
 static void trap_guest_altstack_disabled(stack_t *ss)
 {
@@ -3264,9 +3284,6 @@ static int kbox_guest_addr_is_code(uint64_t addr)
     return 0;
 }
 
-static unsigned char g_vfork_stack_saved[4096];
-static uint64_t g_vfork_stack_lo;
-static size_t g_vfork_stack_len;
 
 static void vfork_save_active_guest_stack(void)
 {
@@ -3324,11 +3341,6 @@ static void vfork_restore_active_guest_stack(void)
     g_vfork_stack_len = 0;
 }
 
-static int g_vfork_notify_wfd = -1;
-static int g_vfork_parent_mem_fd = -1;
-static int g_vfork_parent_active = 0;
-static int g_vfork_cmd_w = -1;
-static int g_vfork_ack_r = -1;
 
 void kbox_syscall_trap_vfork_child_sync(void)
 {

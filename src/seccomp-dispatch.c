@@ -105,6 +105,7 @@ static int untracked_real_fd(const struct kbox_syscall_request *req, long fd)
 #include "rewrite.h"
 #include "seccomp.h"
 #include "shadow-fd.h"
+#include "state-slot.h"
 #include "syscall-nr.h"
 #include "syscall-trap-signal.h"
 #include "syscall-trap.h"
@@ -357,19 +358,7 @@ static struct kbox_dispatch emulate_trap_rt_sigaltstack(
  * stack (no host SA_ONSTACK), then it switches to the guest alt stack, calls
  * the guest handler, and returns through the kernel's normal restorer.
  */
-struct kbox_guest_sigact {
-    uint64_t handler;
-    uint64_t flags;
-    uint64_t restorer;
-    uint64_t mask;
-};
-
-struct kbox_guest_sigwrap {
-    int active;
-    struct kbox_guest_sigact guest;
-};
-
-static struct kbox_guest_sigwrap g_guest_sigwrap[65];
+#define g_guest_sigwrap (kbox_state_slot_get()->guest_sigwrap)
 
 #ifndef SA_RESTORER
 #define SA_RESTORER 0x04000000UL
@@ -1341,7 +1330,7 @@ static int vproc_rewrite_magic_path(struct kbox_supervisor_ctx *ctx,
 
 /* Hidden LKL tmpfs objects for O_PATH emulation.  They are unlinked before
  * the fd is returned, so the guest never observes the temporary name. */
-static unsigned long long opath_hidden_seq;
+#define opath_hidden_seq (kbox_state_slot_get()->opath_hidden_seq)
 
 static int opath_hidden_path(struct kbox_syscall_request *req,
                              const char *tag,

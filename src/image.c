@@ -47,6 +47,7 @@ int kbox_trap_windows_covered;
 #include "rewrite.h"
 #include "seccomp.h"
 #include "shadow-fd.h"
+#include "state-slot.h"
 #include "syscall-trap.h"
 #ifdef KBOX_HAS_WEB
 #include "web.h"
@@ -1899,6 +1900,8 @@ fail:
 
 int kbox_run_image(const struct kbox_image_args *args)
 {
+    (void) kbox_state_slot_init();
+
     /* Block SIGCHLD before any kbox helper thread (e.g. SLIRP's event loop
      * and RX reader, created before kbox_boot_kernel) exists.  The seccomp
      * supervisor relies on SIGCHLD being blocked in every thread so its

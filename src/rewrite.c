@@ -25,6 +25,7 @@ __attribute__((weak)) void kbox_shadow_cleanup_hostfiles(void) {}
 #include "rewrite.h"
 #include "syscall-nr.h"
 #include "syscall-trap.h"
+#include "state-slot.h"
 
 #define EM_X86_64 62
 #define EM_AARCH64 183
@@ -86,7 +87,7 @@ struct runtime_collect_ctx {
     enum kbox_loader_mapping_source source;
 };
 
-static struct kbox_rewrite_runtime *active_rewrite_runtime;
+#define active_rewrite_runtime (kbox_state_slot_get()->active_rewrite_runtime)
 uint64_t kbox_rewrite_child_sp;
 
 static inline struct kbox_rewrite_runtime *load_active_rewrite_runtime(void)
@@ -5072,10 +5073,10 @@ int64_t kbox_syscall_rewrite_aarch64_dispatch(uint64_t origin_addr,
 #endif
 
 #if defined(__x86_64__)
-static unsigned char *g_rw_vfork_frame_addr;
-static unsigned char g_rw_vfork_frame_saved[2048];
-static size_t g_rw_vfork_frame_len;
-static int g_rw_vfork_need_caller_frame;
+#define g_rw_vfork_frame_addr (kbox_state_slot_get()->rw_vfork_frame_addr)
+#define g_rw_vfork_frame_saved (kbox_state_slot_get()->rw_vfork_frame_saved)
+#define g_rw_vfork_frame_len (kbox_state_slot_get()->rw_vfork_frame_len)
+#define g_rw_vfork_need_caller_frame (kbox_state_slot_get()->rw_vfork_need_caller_frame)
 
 void kbox_rewrite_vfork_guest_frame_snapshot(void)
 {

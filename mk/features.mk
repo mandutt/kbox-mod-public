@@ -13,6 +13,7 @@ SRCS     = $(SRC_DIR)/main.c \
            $(SRC_DIR)/procmem.c \
            $(SRC_DIR)/syscall-request.c \
            $(SRC_DIR)/syscall-trap.c \
+           $(SRC_DIR)/state-slot.c \
            $(SRC_DIR)/path.c \
            $(SRC_DIR)/identity.c \
            $(SRC_DIR)/elf.c \

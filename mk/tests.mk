@@ -13,6 +13,7 @@ TEST_SRCS  = $(TEST_DIR)/test-runner.c \
              $(TEST_DIR)/test-elf.c \
              $(TEST_DIR)/test-vproc.c \
              $(TEST_DIR)/test-vpid.c \
+             $(TEST_DIR)/test-state-slot.c \
              $(TEST_DIR)/test-x86-decode.c
 
 # Linux-only tests (depend on inline asm, siginfo_t/ucontext, memfd_create):
@@ -35,6 +36,7 @@ TEST_SUPPORT_SRCS = $(SRC_DIR)/fd-table.c \
                     $(SRC_DIR)/vproc.c \
                     $(SRC_DIR)/vpid.c \
                     $(SRC_DIR)/vpid-elf.c \
+                    $(SRC_DIR)/state-slot.c \
                     $(SRC_DIR)/path.c \
                     $(SRC_DIR)/mount.c \
                     $(TEST_DIR)/test-mount-stubs.c \

@@ -125,6 +125,7 @@ extern void test_elf_init(void);
 extern void test_x86_decode_init(void);
 extern void test_vproc_init(void);
 extern void test_vpid_init(void);
+extern void test_state_slot_init(void);
 
 /* Linux-only test suites */
 #ifdef __linux__
@@ -160,6 +161,7 @@ int main(int argc, char *argv[])
     test_x86_decode_init();
     test_vproc_init();
     test_vpid_init();
+    test_state_slot_init();
 
     /* Linux-only suites */
 #ifdef __linux__
