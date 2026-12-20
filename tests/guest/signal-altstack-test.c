@@ -16,6 +16,12 @@ static volatile sig_atomic_t g_in_range;
 static volatile sig_atomic_t g_flags_ok;
 static volatile sig_atomic_t g_eperm_ok;
 static volatile sig_atomic_t g_siginfo_ok;
+static volatile sig_atomic_t g_nest_limit;
+static volatile sig_atomic_t g_nest_depth;
+static volatile sig_atomic_t g_nest_max;
+static volatile sig_atomic_t g_nest_use_raise;
+static volatile sig_atomic_t g_nest_all_ok;
+static volatile sig_atomic_t g_nest_alternate;
 
 static void handler(int sig, siginfo_t *si, void *uc)
 {
@@ -37,6 +43,27 @@ static void handler(int sig, siginfo_t *si, void *uc)
     nss.ss_flags = 0;
     errno = 0;
     g_eperm_ok = sigaltstack(&nss, NULL) == -1 && errno == EPERM;
+
+    if (g_nest_limit > 0) {
+        int d;
+
+        if (!g_in_range || !g_flags_ok || !g_eperm_ok || !g_siginfo_ok)
+            g_nest_all_ok = 0;
+        d = g_nest_depth++;
+        if (d > g_nest_max)
+            g_nest_max = d;
+        if (d + 1 < g_nest_limit) {
+            int next_sig = sig;
+
+            if (g_nest_alternate)
+                next_sig = sig == SIGUSR1 ? SIGUSR2 : SIGUSR1;
+            if (g_nest_use_raise)
+                (void) raise(next_sig);
+            else
+                (void) kill(getpid(), next_sig);
+        }
+        g_nest_depth--;
+    }
 }
 
 static void reset_state(void)
@@ -92,6 +119,65 @@ static int run_sync_phase(int sig, int use_raise)
     return 0;
 }
 
+static int run_nested_phase(int sig, int use_raise, int depth, int alternate)
+{
+    struct sigaction sa, q, dfl;
+    int sigs[2] = { sig, sig == SIGUSR1 ? SIGUSR2 : SIGUSR1 };
+    int nsig = alternate ? 2 : 1;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
+    for (int i = 0; i < nsig; i++) {
+        if (sigaction(sigs[i], &sa, NULL) != 0) {
+            perror("sigaction install nested");
+            return 1;
+        }
+    }
+    reset_state();
+    g_nest_limit = depth;
+    g_nest_depth = 0;
+    g_nest_max = 0;
+    g_nest_use_raise = use_raise;
+    g_nest_all_ok = 1;
+    g_nest_alternate = alternate;
+    if (use_raise)
+        (void) raise(sig);
+    else
+        (void) kill(getpid(), sig);
+    for (volatile unsigned long i = 0;
+         i < 1600000000UL && g_got < depth; i++) {
+    }
+    if (g_got != depth || g_nest_max != depth - 1 || g_nest_depth != 0 ||
+        !g_nest_all_ok) {
+        printf("FAIL: nested sig=%d raise=%d alt=%d got=%d max=%d depth=%d ok=%d\n",
+               sig, use_raise, alternate, (int) g_got, (int) g_nest_max,
+               (int) g_nest_depth, (int) g_nest_all_ok);
+        g_nest_limit = 0;
+        return 1;
+    }
+    for (int i = 0; i < nsig; i++) {
+        memset(&q, 0, sizeof(q));
+        if (sigaction(sigs[i], NULL, &q) != 0 || q.sa_sigaction != handler ||
+            !(q.sa_flags & (SA_ONSTACK | SA_SIGINFO | SA_NODEFER))) {
+            printf("FAIL: nested sigaction query sig=%d\n", sigs[i]);
+            g_nest_limit = 0;
+            return 1;
+        }
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        if (sigaction(sigs[i], &dfl, NULL) != 0) {
+            perror("sigaction reset nested");
+            g_nest_limit = 0;
+            return 1;
+        }
+    }
+    g_nest_limit = 0;
+    return 0;
+}
+
 int main(void)
 {
     stack_t ss, cur;
@@ -116,6 +202,11 @@ int main(void)
     if (run_sync_phase(SIGUSR1, 0) != 0)
         rc = 1;
     if (run_sync_phase(SIGUSR2, 1) != 0)
+        rc = 1;
+    if (run_nested_phase(SIGUSR1, 0, 8, 0) != 0)
+        rc = 1;
+    if (run_nested_phase(SIGUSR2, 1, 8, 0) != 0)
+    if (run_nested_phase(SIGUSR1, 0, 8, 1) != 0)
         rc = 1;
 
     memset(&sa, 0, sizeof(sa));
