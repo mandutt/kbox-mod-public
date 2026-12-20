@@ -1860,8 +1860,14 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                                     int is_execveat)
 {
     pid_t pid = kbox_syscall_request_pid(req);
-    if (kbox_state_slot_get()->clone_vm_child)
+    if (kbox_state_slot_get()->clone_vm_child) {
+        fprintf(stderr,
+                "kbox: %s in CLONE_VM vfork child is unsupported in "
+                "trap/rewrite runtime; use --syscall-mode seccomp "
+                "(supervisor-VM) or KBOX_CLONE_VM=off for the COW fallback\n",
+                is_execveat ? "execveat" : "execve");
         return kbox_dispatch_errno(ENOTSUP);
+    }
     kbox_exec_tmp_cleanup_pid(ctx, pid);
     /* A shared-LKL vfork child is about to replace the guest image.  Sync its
      * writable ELF data/bss pages into the suspended parent first (before any

@@ -2752,17 +2752,109 @@ static void gmm_snapshot_baseline(void)
     g_gmm_base_count = gmm_read_maps(g_gmm_base, KBOX_GMM_MAX);
 }
 
-static void gmm_pwrite_range(int memfd, uint64_t addr, uint64_t len)
+struct gmm_prof {
+    int enabled;
+    uint64_t start_ns;
+    uint64_t read_ns;
+    uint64_t loop_ns;
+    uint64_t copy_ns;
+    uint64_t copy_bytes;
+    uint64_t copy_calls;
+    uint64_t max_seg_start;
+    uint64_t max_seg_len;
+    uint64_t seg_count;
+    uint64_t copy_seg_count;
+};
+
+static uint64_t gmm_now_ns(void)
 {
+    struct { long tv_sec; long tv_nsec; } ts;
+    (void) gmm_host_syscall(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */,
+                            (uint64_t) (uintptr_t) &ts, 0, 0, 0, 0);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static void gmm_prof_append(char *buf, size_t cap, size_t *off,
+                            const char *s)
+{
+    while (*s && *off + 1 < cap)
+        buf[(*off)++] = *s++;
+}
+
+static void gmm_prof_append_u64(char *buf, size_t cap, size_t *off,
+                                uint64_t v)
+{
+    char tmp[24];
+    int n = 0;
+    if (v == 0) {
+        gmm_prof_append(buf, cap, off, "0");
+        return;
+    }
+    while (v && n < (int) sizeof(tmp)) {
+        tmp[n++] = (char) ('0' + (v % 10));
+        v /= 10;
+    }
+    while (n > 0 && *off + 1 < cap)
+        buf[(*off)++] = tmp[--n];
+}
+
+static void gmm_prof_dump(const struct gmm_prof *pf)
+{
+    char buf[512];
+    size_t off = 0;
+    uint64_t total_ns = gmm_now_ns() - pf->start_ns;
+
+    gmm_prof_append(buf, sizeof(buf), &off, "GMMPROF total_us=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, total_ns / 1000);
+    gmm_prof_append(buf, sizeof(buf), &off, " read_us=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->read_ns / 1000);
+    gmm_prof_append(buf, sizeof(buf), &off, " loop_us=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->loop_ns / 1000);
+    gmm_prof_append(buf, sizeof(buf), &off, " copy_us=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->copy_ns / 1000);
+    gmm_prof_append(buf, sizeof(buf), &off, " copy_bytes=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->copy_bytes);
+    gmm_prof_append(buf, sizeof(buf), &off, " copy_calls=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->copy_calls);
+    gmm_prof_append(buf, sizeof(buf), &off, " segs=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->seg_count);
+    gmm_prof_append(buf, sizeof(buf), &off, " copy_segs=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->copy_seg_count);
+    gmm_prof_append(buf, sizeof(buf), &off, " max_seg=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->max_seg_len);
+    gmm_prof_append(buf, sizeof(buf), &off, " max_start=");
+    gmm_prof_append_u64(buf, sizeof(buf), &off, pf->max_seg_start);
+    gmm_prof_append(buf, sizeof(buf), &off, "\n");
+    (void) gmm_host_syscall(__NR_write, 2, (uint64_t) (uintptr_t) buf,
+                            (uint64_t) off, 0, 0, 0);
+}
+
+static void gmm_pwrite_range(int memfd, uint64_t addr, uint64_t len,
+                             struct gmm_prof *pf)
+{
+    if (pf && pf->enabled) {
+        pf->copy_seg_count++;
+        if (len > pf->max_seg_len) {
+            pf->max_seg_len = len;
+            pf->max_seg_start = addr;
+        }
+    }
     while (len > 0) {
         size_t chunk = len > 65536 ? 65536 : (size_t) len;
+        uint64_t t0 = (pf && pf->enabled) ? gmm_now_ns() : 0;
         int64_t n = gmm_host_syscall(__NR_pwrite64, (uint64_t) memfd,
                                      (uint64_t) (uintptr_t) addr,
                                      (uint64_t) chunk, addr, 0, 0);
         if (n == -EINTR)
             continue;
+        if (pf && pf->enabled) {
+            pf->copy_ns += gmm_now_ns() - t0;
+            pf->copy_calls++;
+        }
         if (n <= 0)
             break;
+        if (pf && pf->enabled)
+            pf->copy_bytes += (uint64_t) n;
         addr += (uint64_t) n;
         len -= (uint64_t) n;
     }
@@ -2969,7 +3061,7 @@ static int gmm_find_cover(const struct kbox_gmm_seg *arr, int n, uint64_t x)
 
 static int gmm_send_map_cur(int memfd, int cmd_w, int ack_r,
                             const struct kbox_gmm_seg *cs, uint64_t x,
-                            uint64_t y)
+                            uint64_t y, struct gmm_prof *pf)
 {
     int copy = 0;
     int is_file = (cs->inode != 0 || cs->dev_major != 0 || cs->dev_minor != 0);
@@ -2994,7 +3086,7 @@ static int gmm_send_map_cur(int memfd, int cmd_w, int ack_r,
                     copy = (cs->prot & (PROT_READ | PROT_WRITE)) != 0;
             }
             if (copy)
-                gmm_pwrite_range(memfd, x, y - x);
+                gmm_pwrite_range(memfd, x, y - x, pf);
             return 0;
         }
     }
@@ -3006,7 +3098,7 @@ static int gmm_send_map_cur(int memfd, int cmd_w, int ack_r,
     if (gmm_send_cmd(cmd_w, ack_r, &c) == 0) {
         copy = cs->prot != 0;
         if (copy)
-            gmm_pwrite_range(memfd, x, y - x);
+            gmm_pwrite_range(memfd, x, y - x, pf);
     }
     return 0;
 }
@@ -3017,6 +3109,11 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
     uint64_t bounds[4 * KBOX_GMM_MAX + 2];
     int ncur, nb = 0;
     int64_t child_brk;
+    struct gmm_prof pf;
+    memset(&pf, 0, sizeof(pf));
+    pf.enabled = getenv("KBOX_GMM_PROFILE") != NULL;
+    if (pf.enabled)
+        pf.start_ns = gmm_now_ns();
 
     if (memfd < 0 || cmd_w < 0)
         return;
@@ -3028,7 +3125,12 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
         c.addr = (uint64_t) child_brk;
         (void) gmm_send_cmd(cmd_w, ack_r, &c);
     }
-    ncur = gmm_read_maps(cur, KBOX_GMM_MAX);
+    {
+        uint64_t t0 = pf.enabled ? gmm_now_ns() : 0;
+        ncur = gmm_read_maps(cur, KBOX_GMM_MAX);
+        if (pf.enabled)
+            pf.read_ns = gmm_now_ns() - t0;
+    }
     for (int i = 0; i < g_gmm_base_count && nb + 2 <= (int)(4 * KBOX_GMM_MAX + 2); i++) {
         bounds[nb++] = g_gmm_base[i].start;
         bounds[nb++] = g_gmm_base[i].end;
@@ -3054,6 +3156,8 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
         }
         nb = w;
     }
+    {
+    uint64_t loop_t0 = pf.enabled ? gmm_now_ns() : 0;
     for (int bi = 0; bi + 1 < nb; bi++) {
         uint64_t x = bounds[bi];
         uint64_t y = bounds[bi + 1];
@@ -3073,7 +3177,7 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
             continue;
         }
         if (ib < 0) {
-            (void) gmm_send_map_cur(memfd, cmd_w, ack_r, &cur[ic], x, y);
+            (void) gmm_send_map_cur(memfd, cmd_w, ack_r, &cur[ic], x, y, &pf);
             continue;
         }
         const struct kbox_gmm_seg *bs = &g_gmm_base[ib];
@@ -3087,7 +3191,7 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
         int same_prot = bs->prot == cs->prot;
         if (same_meta && same_prot) {
             if (!cs->shared && (cs->prot & PROT_WRITE) != 0)
-                gmm_pwrite_range(memfd, x, y - x);
+                gmm_pwrite_range(memfd, x, y - x, &pf);
         } else if (same_meta) {
             struct kbox_gmm_cmd c;
             memset(&c, 0, sizeof(c));
@@ -3099,10 +3203,15 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
             if (!cs->shared &&
                 ((cs->prot | bs->prot) & PROT_WRITE) != 0 &&
                 (cs->prot & PROT_READ) != 0)
-                gmm_pwrite_range(memfd, x, y - x);
+                gmm_pwrite_range(memfd, x, y - x, &pf);
         } else {
-            (void) gmm_send_map_cur(memfd, cmd_w, ack_r, cs, x, y);
+            (void) gmm_send_map_cur(memfd, cmd_w, ack_r, cs, x, y, &pf);
         }
+    }
+    if (pf.enabled) {
+        pf.seg_count = (uint64_t) ncur;
+        pf.loop_ns = gmm_now_ns() - loop_t0;
+    }
     }
     for (int mi = 0; mi < g_madv_count; mi++) {
         uint64_t ms = g_madv[mi].start;
@@ -3122,6 +3231,8 @@ static void gmm_sync_child(int memfd, int cmd_w, int ack_r)
                 break;
         }
     }
+    if (pf.enabled)
+        gmm_prof_dump(&pf);
 }
 
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th)
