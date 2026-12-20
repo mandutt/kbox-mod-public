@@ -66,6 +66,7 @@ struct kbox_trap_ksigaction {
 
 static kbox_tramp_fn g_trap_tramp;
 static int sendmsg_has_virtual_fd(const struct msghdr *m);
+static int native_vfork_enabled(void);
 
 static const unsigned char g_trap_code[] = {
     0x48, 0x89, 0xf8, 0x48, 0x89, 0xf7, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xca,
@@ -889,14 +890,31 @@ static long kbox_trap_vfork_like(void)
 #endif
 }
 
+#if defined(__x86_64__) && defined(SYS_vfork)
+__attribute__((naked)) static pid_t native_vfork_asm(void)
+{
+    /* No C frame below the caller RSP: pop the return address before the
+     * syscall so the suspended parent resumes at the caller's RSP, matching
+     * musl's vfork wrapper. */
+    __asm__ volatile("pop %rdx\n\t"
+                     "mov $58, %rax\n\t"
+                     "syscall\n\t"
+                     "push %rdx\n\t"
+                     "ret\n\t");
+}
+#endif
+
 pid_t vfork(void)
 {
-    /* kbox's seccomp supervisor rewrites the guest exec pathname in place.
-     * A real vfork child shares the parent's address space, so that rewrite
-     * (and argv[0] aliasing it) corrupts the parent's memory: Python
-     * subprocess() segfaults and os.system() reports "5: applet not found".
-     * Emulate with a COW fork, pausing the parent on a CLOEXEC pipe until the
-     * child execs/exits (microseconds; callers only exec or _exit). */
+    /* Under KBOX_SUPERVISOR_VM, executed guest code has no kbox host runtime
+     * and the supervisor handles exec via a stack-safe handoff, so native
+     * kernel vfork is safe.  Otherwise keep the legacy COW emulation: the
+     * supervisor's in-place exec pathname rewrite would corrupt a shared
+     * parent address space. */
+#if defined(__x86_64__) && defined(SYS_vfork)
+    if (native_vfork_enabled())
+        return native_vfork_asm();
+#endif
     return (pid_t) kbox_trap_vfork_like();
 }
 
@@ -944,18 +962,54 @@ static char **exec_env_prepare(char *const envp[], const char *assign_value,
     return stack_env;
 }
 
+static int native_vfork_enabled(void)
+{
+    const char *v = getenv("KBOX_SUPERVISOR_VM");
+    return v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+}
+
+static long exec_handoff_retry(long ret, char *const argv[], char **envp)
+{
+    if (ret <= -KBOX_EXEC_HANDOFF_BASE &&
+        ret > -(KBOX_EXEC_HANDOFF_BASE + 65535)) {
+        long fd = -ret - KBOX_EXEC_HANDOFF_BASE;
+        static const char empty_path[] = "";
+#ifdef SYS_execveat
+        return g_trap_tramp(SYS_execveat, fd,
+                            (long) (uintptr_t) empty_path, (long) argv,
+                            (long) envp, AT_EMPTY_PATH, 0);
+#else
+        return -ENOSYS;
+#endif
+    }
+    return ret;
+}
+
 static int execve_common(const char *path, char *const argv[],
                          char *const envp[], const char *assign_value)
 {
     char *stack_env[512];
     char preload_buf[4096];
     char **use_env = NULL;
+    char *const *env = envp;
 
     if (vpid_enabled()) {
         use_env = exec_env_prepare(envp, assign_value, stack_env, 512,
                                    preload_buf, sizeof(preload_buf));
+        if (use_env)
+            env = (char *const *) use_env;
     }
-    return (int) syscall(SYS_execve, path, argv, use_env ? use_env : envp);
+    if (native_vfork_enabled() && g_trap_tramp) {
+        long r = g_trap_tramp(SYS_execve, (long) path, (long) argv,
+                              (long) env, 0, 0, 0);
+        r = exec_handoff_retry(r, argv, (char **) env);
+        if (r < 0) {
+            errno = (int) -r;
+            return -1;
+        }
+        return (int) r;
+    }
+    return (int) syscall(SYS_execve, path, argv, env);
 }
 
 int execve(const char *path, char *const argv[], char *const envp[])

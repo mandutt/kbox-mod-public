@@ -87,6 +87,14 @@ typedef long (*kbox_tramp_fn)(long nr, long a1, long a2, long a3, long a4,
 
 static kbox_tramp_fn g_tramp;
 static int g_vpid_active;
+static int g_native_vfork;
+static const unsigned char g_native_tramp_code[] = {
+    0x0f, 0x05,                   /* syscall */
+    0xff, 0x25, 0x00, 0x00, 0x00, 0x00, /* jmp *0(%rip) */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* target qword */
+};
+#define KBOX_VPID_NATIVE_TRAMP_OFF 0x100UL
+#define KBOX_VPID_NATIVE_TRAMP_TARGET (KBOX_VPID_TRAMP_ADDR + KBOX_VPID_NATIVE_TRAMP_OFF + 8UL)
 static unsigned long g_app_mask_addr;
 static unsigned long g_all_mask_addr;
 
@@ -517,6 +525,32 @@ static long do_vfork_like(void)
     return r;
 }
 
+static void native_vfork_redirect(ucontext_t *uc, long nr)
+{
+    unsigned long next = (unsigned long) uc->uc_mcontext.gregs[REG_RIP];
+    *(volatile unsigned long *) (uintptr_t) KBOX_VPID_NATIVE_TRAMP_TARGET = next;
+    uc->uc_mcontext.gregs[REG_RAX] = nr;
+    uc->uc_mcontext.gregs[REG_RIP] =
+        (greg_t) (KBOX_VPID_TRAMP_ADDR + KBOX_VPID_NATIVE_TRAMP_OFF);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static long exec_handoff_retry(long ret, long argv, char **envp)
+{
+    if (ret <= -KBOX_EXEC_HANDOFF_BASE &&
+        ret > -(KBOX_EXEC_HANDOFF_BASE + 65535)) {
+        long fd = -ret - KBOX_EXEC_HANDOFF_BASE;
+        static const char empty_path[] = "";
+#ifdef SYS_execveat
+        return g_tramp(SYS_execveat, fd, (long) (uintptr_t) empty_path, argv,
+                       (long) envp, 0x1000L /* AT_EMPTY_PATH */, 0);
+#else
+        return -ENOSYS;
+#endif
+    }
+    return ret;
+}
+
 static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
 {
     ucontext_t *uc = (ucontext_t *) uctx;
@@ -577,6 +611,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
     case SYS_execve: {
         char *const *ne = build_exec_env((char *const *) (uintptr_t) a3);
         ret = g_tramp(SYS_execve, a1, a2, (long) ne, a4, a5, a6);
+        ret = exec_handoff_retry(ret, a2, ne);
         break;
     }
 #endif
@@ -584,6 +619,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
     case SYS_execveat: {
         char *const *ne = build_exec_env((char *const *) (uintptr_t) a4);
         ret = g_tramp(SYS_execveat, a1, a2, a3, (long) ne, a5, a6);
+        ret = exec_handoff_retry(ret, a3, ne);
         break;
     }
 #endif
@@ -632,11 +668,24 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
 #endif
 #ifdef SYS_vfork
     case SYS_vfork:
+        if (g_native_vfork) {
+            native_vfork_redirect(uc, nr);
+            return;
+        }
         ret = do_vfork_like();
         break;
 #endif
     case SYS_clone:
         if (a1 & CLONE_VFORK) {
+            /* A raw clone(..., child_stack=0) trap lands inside the caller's C
+             * syscall wrapper on the shared stack; returning there lets the
+             * child pop/reuse the frame the suspended parent must resume on.
+             * Keep COW emulation for that form; separate child stacks are
+             * stack-safe for native CLONE_VM. */
+            if (g_native_vfork && a2) {
+                native_vfork_redirect(uc, nr);
+                return;
+            }
             ret = do_vfork_like();
             if (ret == 0 && a2)
                 uc->uc_mcontext.gregs[REG_RSP] = (greg_t) a2;
@@ -648,6 +697,22 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
     case SYS_clone3: {
         uint64_t flags = *(const uint64_t *) (uintptr_t) a1;
         if (flags & CLONE_VFORK) {
+            const uint64_t *ca0 = (const uint64_t *) (uintptr_t) a1;
+            if (g_native_vfork && ca0[5] && ca0[6]) {
+                /* Some older kernels reject clone3 under a seccomp filter
+                 * (returns ENOSYS even for USER_NOTIF/ALLOW).  Translate the
+                 * vfork-style clone3 into the equivalent raw clone so the
+                 * path works on both 6.6- and 6.18-class hosts. */
+                uint64_t cflags = ca0[0] | (ca0[4] & 0xffULL);
+                uint64_t stack_top = ca0[5] + ca0[6];
+                uc->uc_mcontext.gregs[REG_RDI] = (greg_t) cflags;
+                uc->uc_mcontext.gregs[REG_RSI] = (greg_t) stack_top;
+                uc->uc_mcontext.gregs[REG_RDX] = (greg_t) ca0[3];
+                uc->uc_mcontext.gregs[REG_R10] = (greg_t) ca0[2];
+                uc->uc_mcontext.gregs[REG_R8] = (greg_t) ca0[7];
+                native_vfork_redirect(uc, SYS_clone);
+                return;
+            }
             ret = do_vfork_like();
             if (ret == 0) {
                 const uint64_t *ca = (const uint64_t *) (uintptr_t) a1;
@@ -871,6 +936,7 @@ __attribute__((used)) void interp_start(unsigned long *sp)
 {
     unsigned long argc = sp[0];
     unsigned long *p = sp + 1 + argc + 1;
+    char **envp = (char **) (sp + 1 + argc + 1);
     struct kbox_vpid_auxv *av;
     unsigned long entry = 0;
     unsigned long at_phdr = 0;
@@ -894,6 +960,20 @@ __attribute__((used)) void interp_start(unsigned long *sp)
     }
     if (!entry)
         raw6(SYS_exit, 111, 0, 0, 0, 0, 0);
+    if (envp) {
+        for (; *envp; envp++) {
+            const char *e = *envp;
+            if (e[0] == 'K' && e[1] == 'B' && e[2] == 'O' && e[3] == 'X' &&
+                e[4] == '_' && e[5] == 'S' && e[6] == 'U' && e[7] == 'P' &&
+                e[8] == 'E' && e[9] == 'R' && e[10] == 'V' && e[11] == 'I' &&
+                e[12] == 'S' && e[13] == 'O' && e[14] == 'R' && e[15] == '_' &&
+                e[16] == 'V' && e[17] == 'M' && e[18] == '=' &&
+                e[19] && e[19] != '0' && e[19] != 'o') {
+                g_native_vfork = 1;
+                break;
+            }
+        }
+    }
 
     /* Disabled explicitly by the supervisor or not running under kbox: jump
      * straight to the guest without touching signal state. */
@@ -908,6 +988,9 @@ __attribute__((used)) void interp_start(unsigned long *sp)
         if (m == (long) KBOX_VPID_TRAMP_ADDR) {
             copy_bytes((void *) (uintptr_t) KBOX_VPID_TRAMP_ADDR,
                        g_tramp_code, sizeof(g_tramp_code));
+            copy_bytes((void *) (uintptr_t) (KBOX_VPID_TRAMP_ADDR +
+                                             KBOX_VPID_NATIVE_TRAMP_OFF),
+                       g_native_tramp_code, sizeof(g_native_tramp_code));
             g_tramp = (kbox_tramp_fn) (uintptr_t) KBOX_VPID_TRAMP_ADDR;
             g_vpid_active = 1;
             /* Use the fixed trampoline page so an inherited filter from a

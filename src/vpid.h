@@ -23,6 +23,11 @@
 #define KBOX_PRCTL_VPID_REAP 0x4b424409
 #define KBOX_PRCTL_SCM_SEND 0x4b42440a
 
+/* Supervisor exec handoff token for vfork-shared children: the guest interp
+ * receives -(KBOX_EXEC_HANDOFF_BASE + tracee_fd) from an intercepted execve
+ * and retries with execveat(tracee_fd, "", argv, envp, AT_EMPTY_PATH). */
+#define KBOX_EXEC_HANDOFF_BASE 0x4b484400L
+
 struct kbox_vpid_entry {
     pid_t real;
     pid_t vpid;

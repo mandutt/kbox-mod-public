@@ -27,6 +27,7 @@
 #include "shadow-fd.h"
 #include "state-slot.h"
 #include "syscall-nr.h"
+#include "vpid.h"
 #include "syscall-trap-signal.h"
 #include "syscall-trap.h"
 
@@ -1821,6 +1822,39 @@ static int exec_script_interp_from_memfd(int memfd, char *out, size_t cap)
     return out[0] == '/';
 }
 
+static int exec_supervisor_vm_enabled(void)
+{
+    const char *v = getenv("KBOX_SUPERVISOR_VM");
+    return v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+}
+
+static int exec_pid_has_vpid_interp(pid_t pid)
+{
+    char path[64];
+    char line[512];
+    FILE *fp;
+    int found = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int) pid);
+    fp = fopen(path, "re");
+    if (!fp)
+        return 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, "6a0000000000-")) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static int exec_handoff_eligible(pid_t pid)
+{
+    return exec_supervisor_vm_enabled() && exec_is_vfork_child(pid) &&
+           exec_pid_has_vpid_interp(pid);
+}
+
 struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                                     struct kbox_supervisor_ctx *ctx,
                                     int is_execveat)
@@ -2133,6 +2167,25 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
 
     if (tracee_exec_fd < 0)
         return kbox_dispatch_errno(-tracee_exec_fd);
+
+    if (exec_handoff_eligible(pid)) {
+        /* Stack-safe supervisor exec handoff: do not touch the shared parent
+         * address space (pathname/argv/envp).  Return a private token carrying
+         * the injected memfd number; the guest vpid interp retries with
+         * execveat(fd, "", argv, envp, AT_EMPTY_PATH), which the supervisor
+         * handles via the AT_EMPTY_PATH CONTINUE fast path. */
+        kbox_dispatch_record_exe(ctx, exe_record);
+        close_cloexec_with_writeback(ctx, pid);
+        if (ctx->proc_mem_fd >= 0) {
+            close(ctx->proc_mem_fd);
+            ctx->proc_mem_fd = -1;
+        }
+        if (ctx->verbose)
+            fprintf(stderr,
+                    "kbox: exec %s: vfork-shared supervisor handoff fd=%d\n",
+                    pathbuf, tracee_exec_fd);
+        return kbox_dispatch_value(-(KBOX_EXEC_HANDOFF_BASE + tracee_exec_fd));
+    }
 
     /* Overwrite the pathname in the tracee's memory with /proc/self/fd/<N>.
      * The kernel has not yet copied the pathname (getname happens after the

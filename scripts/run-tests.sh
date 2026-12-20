@@ -435,6 +435,18 @@ for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-loc
     fi
 done
 
+# P3 supervisor-VM shared-LKL vfork/exec handoff (static guest vpid interp).
+for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test clone-vfork-test vfork-test posix-spawn-test posix-spawn-actions-test exec-shared-test exec-replace-test exec-script-test exec-cloexec-test shebang-test shebang-args-test shebang-multi-test shebang-path-test; do
+    if guest_has_test "$_t"; then
+        expect_success "$_t-supervisor-vm" \
+            env KBOX_SHARED_LKL=1 KBOX_SUPERVISOR_VM=require \
+            "$KBOX" -S "$ROOTFS" --syscall-mode seccomp -- "/opt/tests/$_t"
+    else
+        printf "  %-40s ${YELLOW}SKIP${NC} (not in rootfs)\n" "$_t"
+        SKIP=$((SKIP + 1))
+    fi
+done
+
 for _t in fdpath-modes-test sysdev-test pty-test procmagic-test opath-test ptyhost-test statfs-test pio-test pio-flags-test altstack-test signal-altstack-test signal-altstack-overflow-test; do
     if guest_has_test "$_t"; then
         for _mode in trap rewrite; do
