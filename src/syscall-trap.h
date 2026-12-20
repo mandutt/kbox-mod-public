@@ -74,6 +74,11 @@ struct kbox_trap_thread_state {
     stack_t guest_altstack;
     int guest_altstack_valid;
     int guest_altstack_on_stack;
+    int pending_self_sig;
+    int pending_self_kind;
+    pid_t pending_self_tgid;
+    pid_t pending_self_tid;
+    int pending_sigmask_apply;
 };
 
 /* Shared-LKL guest threads: serialize in-process dispatch and lazily bind
@@ -91,6 +96,10 @@ int kbox_syscall_trap_get_altstack(void *out);
 int kbox_syscall_trap_set_altstack(const void *in);
 int kbox_syscall_trap_altstack_on_stack(void);
 void kbox_syscall_trap_set_altstack_on_stack(int on);
+void kbox_syscall_trap_queue_self_signal(int kind, pid_t tgid, pid_t tid,
+                                          int sig);
+void kbox_syscall_trap_mark_sigmask_apply(void);
+void kbox_syscall_trap_sigset_strip_reserved(void *mask, size_t len);
 
 struct kbox_syscall_trap_runtime {
     struct kbox_supervisor_ctx *ctx;

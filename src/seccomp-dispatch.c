@@ -215,13 +215,12 @@ static struct kbox_dispatch emulate_trap_rt_sigprocmask(
     }
 
     if (kbox_syscall_trap_set_sigmask(next, sizeof(next)) < 0) {
-        sigset_t apply;
-        memcpy(&apply, next, sizeof(next));
-        if (sigprocmask(SIG_SETMASK, &apply, NULL) < 0)
-            return kbox_dispatch_errno(EIO);
-        /* rewrite mode has no ucontext; remember the guest mask so the
-         * service thread can tell whether tkill/tgkill stays pending. */
+        /* Rewrite mode has no ucontext.  Record the guest mask now and apply
+         * it only on the fs_leave return path: calling sigprocmask(2) here
+         * would deliver any pending unblocked signal inside kbox dispatch
+         * while the host alt stack / host FS are still active. */
         (void) kbox_syscall_trap_set_shadow_sigmask(next, sizeof(next));
+        kbox_syscall_trap_mark_sigmask_apply();
     }
 
     if (kbox_syscall_trap_get_pending(pending, sizeof(pending)) == 0) {
@@ -243,6 +242,27 @@ static int trap_sigmask_contains_signal(int signo)
         kbox_syscall_trap_get_shadow_sigmask(&current, sizeof(current)) < 0)
         return 0;
     return sigismember(&current, signo) == 1;
+}
+
+static int self_signal_block_for_defer(int sig, uint64_t *oldmask)
+{
+    uint64_t mask;
+
+    if (sig <= 0 || sig > 64 || !oldmask)
+        return 0;
+    mask = 1ULL << (unsigned) (sig - 1);
+    *oldmask = 0;
+    return kbox_syscall_trap_host_syscall6(
+               __NR_rt_sigprocmask, SIG_BLOCK,
+               (uint64_t) (uintptr_t) &mask,
+               (uint64_t) (uintptr_t) oldmask, 8, 0, 0) == 0;
+}
+
+static void self_signal_restore_mask(uint64_t oldmask)
+{
+    (void) kbox_syscall_trap_host_syscall6(
+        __NR_rt_sigprocmask, SIG_SETMASK, (uint64_t) (uintptr_t) &oldmask, 0,
+        8, 0, 0);
 }
 
 static struct kbox_dispatch emulate_trap_rt_sigpending(
@@ -11413,6 +11433,31 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                     (void) kbox_proc_fd_preexit(&ctx->proc_fd, tgid,
                                                 ctx->sysnrs);
             }
+            if (request_uses_trap_signals(req) && sig > 0 && sig <= 64 &&
+                real == (pid_t) kbox_syscall_request_pid(req)) {
+                if (req->source == KBOX_SYSCALL_SOURCE_REWRITE) {
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    kbox_syscall_trap_queue_self_signal(1, real, 0, sig);
+                    return kbox_dispatch_value(0);
+                }
+                if (req->source == KBOX_SYSCALL_SOURCE_TRAP) {
+                    uint64_t oldmask = 0;
+                    int blocked =
+                        self_signal_block_for_defer(sig, &oldmask);
+                    long ret = syscall(SYS_kill, real, sig);
+                    if (ret < 0) {
+                        int err = errno;
+
+                        if (blocked)
+                            self_signal_restore_mask(oldmask);
+                        return kbox_dispatch_errno(err);
+                    }
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    return kbox_dispatch_value(0);
+                }
+            }
             long ret = syscall(SYS_kill, real, sig);
             if (ret < 0)
                 return kbox_dispatch_errno(errno);
@@ -11467,6 +11512,32 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                 real_tgid > 0)
                 (void) kbox_proc_fd_preexit(&ctx->proc_fd, real_tgid,
                                             ctx->sysnrs);
+            if (request_uses_trap_signals(req) && sig > 0 && sig <= 64 &&
+                real_tid == (pid_t) kbox_syscall_request_pid(req)) {
+                if (req->source == KBOX_SYSCALL_SOURCE_REWRITE) {
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    kbox_syscall_trap_queue_self_signal(2, real_tgid, real_tid,
+                                                        sig);
+                    return kbox_dispatch_value(0);
+                }
+                if (req->source == KBOX_SYSCALL_SOURCE_TRAP) {
+                    uint64_t oldmask = 0;
+                    int blocked =
+                        self_signal_block_for_defer(sig, &oldmask);
+                    long ret = syscall(SYS_tgkill, real_tgid, real_tid, sig);
+                    if (ret < 0) {
+                        int err = errno;
+
+                        if (blocked)
+                            self_signal_restore_mask(oldmask);
+                        return kbox_dispatch_errno(err);
+                    }
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    return kbox_dispatch_value(0);
+                }
+            }
             long ret = syscall(SYS_tgkill, real_tgid, real_tid, sig);
             if (ret < 0)
                 return kbox_dispatch_errno(errno);
@@ -11509,6 +11580,31 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                 if (tgid > 0)
                     (void) kbox_proc_fd_preexit(&ctx->proc_fd, tgid,
                                                 ctx->sysnrs);
+            }
+            if (request_uses_trap_signals(req) && sig > 0 && sig <= 64 &&
+                real_tid == (pid_t) kbox_syscall_request_pid(req)) {
+                if (req->source == KBOX_SYSCALL_SOURCE_REWRITE) {
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    kbox_syscall_trap_queue_self_signal(3, 0, real_tid, sig);
+                    return kbox_dispatch_value(0);
+                }
+                if (req->source == KBOX_SYSCALL_SOURCE_TRAP) {
+                    uint64_t oldmask = 0;
+                    int blocked =
+                        self_signal_block_for_defer(sig, &oldmask);
+                    long ret = syscall(SYS_tkill, real_tid, sig);
+                    if (ret < 0) {
+                        int err = errno;
+
+                        if (blocked)
+                            self_signal_restore_mask(oldmask);
+                        return kbox_dispatch_errno(err);
+                    }
+                    if (trap_sigmask_contains_signal(sig))
+                        (void) kbox_syscall_trap_add_pending_signal(sig);
+                    return kbox_dispatch_value(0);
+                }
             }
             long ret = syscall(SYS_tkill, real_tid, sig);
             if (ret < 0)

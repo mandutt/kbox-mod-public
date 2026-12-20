@@ -183,6 +183,12 @@ void kbox_syscall_trap_child_reset(void)
             trap_threads[i].runtime = NULL;
             trap_threads[i].guest_altstack_valid = 0;
             trap_threads[i].guest_altstack_on_stack = 0;
+            trap_threads[i].pending_self_sig = 0;
+            trap_threads[i].pending_self_kind = 0;
+            trap_threads[i].pending_self_tgid = 0;
+            trap_threads[i].pending_self_tid = 0;
+            trap_threads[i].pending_sigmask_apply = 0;
+            trap_threads[i].pending_sigmask_apply = 0;
         }
         return;
     }
@@ -201,6 +207,11 @@ void kbox_syscall_trap_child_reset(void)
         trap_threads[i].signal_state = KBOX_TRAP_SIGNAL_IDLE;
         trap_threads[i].guest_altstack_valid = 0;
         trap_threads[i].guest_altstack_on_stack = 0;
+        trap_threads[i].pending_self_sig = 0;
+        trap_threads[i].pending_self_kind = 0;
+        trap_threads[i].pending_self_tgid = 0;
+        trap_threads[i].pending_self_tid = 0;
+            trap_threads[i].pending_sigmask_apply = 0;
     }
     *cur = saved;
     cur->tid = tid;
@@ -370,6 +381,11 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
     slot->slot_index = (int) (slot - trap_threads);
     slot->guest_altstack_valid = 0;
     slot->guest_altstack_on_stack = 0;
+    slot->pending_self_sig = 0;
+    slot->pending_self_kind = 0;
+    slot->pending_self_tgid = 0;
+    slot->pending_self_tid = 0;
+    slot->pending_sigmask_apply = 0;
     memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
     slot->guest_altstack.ss_flags = SS_DISABLE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
@@ -408,7 +424,12 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
         slot->guest_altstack = runtime->thread_state->guest_altstack;
         slot->guest_altstack_valid = runtime->thread_state->guest_altstack_valid;
     } else {
-        slot->guest_altstack_valid = 0;
+        slot->guest_altstack_on_stack = 0;
+        slot->pending_self_sig = 0;
+        slot->pending_self_kind = 0;
+        slot->pending_self_tgid = 0;
+        slot->pending_self_tid = 0;
+    slot->pending_sigmask_apply = 0;
         memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
         slot->guest_altstack.ss_flags = SS_DISABLE;
     }
@@ -601,6 +622,12 @@ void kbox_rewrite_fs_leave(uint64_t saved)
 {
     uint64_t host = read_host_fs_base();
     struct kbox_trap_thread_state *th = trap_thread_lookup_host_fs(host);
+    int psig = 0;
+    int pkind = 0;
+    pid_t ptgid = 0;
+    pid_t ptid = 0;
+    int papply_set = 0;
+    sigset_t papply;
 
     if (!th)
         th = trap_thread_lookup_tid(trap_raw_gettid());
@@ -610,7 +637,44 @@ void kbox_rewrite_fs_leave(uint64_t saved)
     } else {
         write_host_fs_base(saved);
     }
+    if (th && th->pending_self_sig > 0) {
+        psig = th->pending_self_sig;
+        pkind = th->pending_self_kind;
+        ptgid = th->pending_self_tgid;
+        ptid = th->pending_self_tid;
+        th->pending_self_sig = 0;
+        th->pending_self_kind = 0;
+        th->pending_self_tgid = 0;
+        th->pending_self_tid = 0;
+    }
+    if (th && th->pending_sigmask_apply) {
+        papply = th->emulated_sigmask;
+        th->pending_sigmask_apply = 0;
+        papply_set = 1;
+    }
     kbox_trap_dispatch_gate_leave();
+    if (papply_set) {
+        kbox_syscall_trap_sigset_strip_reserved(&papply, sizeof(papply));
+        (void) kbox_syscall_trap_host_syscall6(
+            __NR_rt_sigprocmask, SIG_SETMASK, (uint64_t) (uintptr_t) &papply,
+            0, 8, 0, 0);
+    }
+    if (psig > 0) {
+        /* Deliver a queued self-signal only after the rewrite runtime has
+         * returned to the guest stack/FS.  Delivering it inside dispatch
+         * would nest a guest SA_ONSTACK handler while kbox still owns the
+         * host alt stack. */
+        if (pkind == 1)
+            (void) kbox_syscall_trap_host_syscall6(
+                __NR_kill, (uint64_t) ptgid, (uint64_t) psig, 0, 0, 0, 0);
+        else if (pkind == 2)
+            (void) kbox_syscall_trap_host_syscall6(
+                __NR_tgkill, (uint64_t) ptgid, (uint64_t) ptid,
+                (uint64_t) psig, 0, 0, 0);
+        else if (pkind == 3)
+            (void) kbox_syscall_trap_host_syscall6(
+                __NR_tkill, (uint64_t) ptid, (uint64_t) psig, 0, 0, 0, 0);
+    }
 }
 #endif
 
@@ -3163,6 +3227,27 @@ void kbox_syscall_trap_set_altstack_on_stack(int on)
         }
     }
     g_fallback_guest_altstack_on_stack = on;
+}
+
+void kbox_syscall_trap_queue_self_signal(int kind, pid_t tgid, pid_t tid,
+                                          int sig)
+{
+    struct kbox_trap_thread_state *th = trap_thread_from_override_or_tid();
+
+    if (!th)
+        return;
+    th->pending_self_sig = sig;
+    th->pending_self_kind = kind;
+    th->pending_self_tgid = tgid;
+    th->pending_self_tid = tid;
+}
+
+void kbox_syscall_trap_mark_sigmask_apply(void)
+{
+    struct kbox_trap_thread_state *th = trap_thread_from_override_or_tid();
+
+    if (th)
+        th->pending_sigmask_apply = 1;
 }
 
 static int kbox_guest_addr_is_code(uint64_t addr)

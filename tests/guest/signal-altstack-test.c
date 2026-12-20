@@ -39,6 +39,59 @@ static void handler(int sig, siginfo_t *si, void *uc)
     g_eperm_ok = sigaltstack(&nss, NULL) == -1 && errno == EPERM;
 }
 
+static void reset_state(void)
+{
+    g_got = 0;
+    g_in_range = g_flags_ok = g_eperm_ok = g_siginfo_ok = 0;
+}
+
+static int run_sync_phase(int sig, int use_raise)
+{
+    struct sigaction sa, q, dfl;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    if (sigaction(sig, &sa, NULL) != 0) {
+        perror("sigaction install sync");
+        return 1;
+    }
+    reset_state();
+    if (use_raise)
+        (void) raise(sig);
+    else
+        (void) kill(getpid(), sig);
+    for (volatile unsigned long i = 0; i < 800000000UL && g_got == 0; i++) {
+    }
+    if (g_got != 1) {
+        printf("FAIL: sync handler not run (sig=%d got=%d)\n", sig,
+               (int) g_got);
+        return 1;
+    }
+    if (!g_in_range || !g_flags_ok || !g_eperm_ok || !g_siginfo_ok) {
+        printf("FAIL: sync checks sig=%d range=%d flags=%d eperm=%d "
+               "siginfo=%d\n",
+               sig, (int) g_in_range, (int) g_flags_ok, (int) g_eperm_ok,
+               (int) g_siginfo_ok);
+        return 1;
+    }
+    memset(&q, 0, sizeof(q));
+    if (sigaction(sig, NULL, &q) != 0 || q.sa_sigaction != handler ||
+        !(q.sa_flags & (SA_ONSTACK | SA_SIGINFO))) {
+        printf("FAIL: sync sigaction query sig=%d\n", sig);
+        return 1;
+    }
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    if (sigaction(sig, &dfl, NULL) != 0) {
+        perror("sigaction reset sync");
+        return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     stack_t ss, cur;
@@ -60,6 +113,11 @@ int main(void)
         return 1;
     }
 
+    if (run_sync_phase(SIGUSR1, 0) != 0)
+        rc = 1;
+    if (run_sync_phase(SIGUSR2, 1) != 0)
+        rc = 1;
+
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = handler;
     sigemptyset(&sa.sa_mask);
@@ -70,8 +128,7 @@ int main(void)
         return 1;
     }
 
-    g_got = 0;
-    g_in_range = g_flags_ok = g_eperm_ok = g_siginfo_ok = 0;
+    reset_state();
     {
         struct itimerval it;
 
