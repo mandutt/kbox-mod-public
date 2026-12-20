@@ -106,6 +106,7 @@
 - proot sandbox/proot 플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
 - WSL full 이미지/suite는 proot sandbox acceptance와 별도이며 최신 195케이스와 동기화되지 않을 수 있음. WSL `check-unit`은 305/305, WSL full 실행에서는 `peercred-scm-test`(WSL2 6.18 host kernel 차이, proot sandbox 6.8 PASS)와 외부 네트워크 의존 `net-wget-external` flake가 남음. proot sandbox suite **195/0/0**이 acceptance 기준
 - 커널 5.19 미만은 `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`가 없어 `NEW_LISTENER`로 fallback되며, 그 환경에서는 supervisor self-signal/`raise` EINTR 한계가 남음 (proot sandbox 6.12/WSL 6.18은 flag 지원)
+- LKL SMP는 upstream 6.18 `arch/lkl`에서 미지원(`config LKL depends on !SMP`; SMP spinlock/percpu/IPI/RCU 훅 없음). 2017년 4.x 프로토타입은 미병합이며 IPI/`lkl_cpu_get()` 데드락 등 미해결. 강제 `CONFIG_SMP=y` 빌드는 `asm/spinlock_types.h` 부재로 prepare0에서 실패함(재검토 보고서 `kbox-review/kbox_phase1_lkl_smp_reassessment_20261220.md`). SMP 포팅은 arch/lkl 전면 작업으로 별도 프로젝트급이며, 현재는 단일 CPU LKL + blocking 시 CPU 토큰 양보로 운용
 - vPID table 상한은 4096이며 proot sandbox cgroup `pids.max=4096`과 동일한 범위 (초과 시 vpid 할당 실패)
 
 ## 라이선스
