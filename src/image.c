@@ -1898,6 +1898,39 @@ fail:
     _exit(1);
 }
 
+static int kbox_supervisor_vm_prepare(const struct kbox_image_args *args)
+{
+    const char *v = getenv("KBOX_SUPERVISOR_VM");
+    int require;
+    int supported = 0;
+
+    if (!v || !*v || strcmp(v, "0") == 0 || strcmp(v, "off") == 0)
+        return 0;
+    if (strcmp(v, "auto") != 0 && strcmp(v, "require") != 0 &&
+        strcmp(v, "1") != 0) {
+        fprintf(stderr,
+                "kbox: invalid KBOX_SUPERVISOR_VM=%s (use off|auto|require)\n",
+                v);
+        return -1;
+    }
+    require = strcmp(v, "require") == 0;
+#if defined(__x86_64__)
+    supported = args && args->syscall_mode == KBOX_SYSCALL_MODE_SECCOMP &&
+                kbox_lkl_shared_active();
+#endif
+    if (!supported) {
+        if (require) {
+            fprintf(stderr,
+                    "kbox: KBOX_SUPERVISOR_VM=require requires "
+                    "--syscall-mode=seccomp with shared LKL on x86_64\n");
+            return -1;
+        }
+        (void) setenv("KBOX_SUPERVISOR_VM", "0", 1);
+        return 0;
+    }
+    return 0;
+}
+
 int kbox_run_image(const struct kbox_image_args *args)
 {
     (void) kbox_state_slot_init();
@@ -2402,6 +2435,9 @@ keeper_booted:
         struct kbox_loader_launch launch;
 
         memset(&launch, 0, sizeof(launch));
+
+        if (kbox_supervisor_vm_prepare(args) < 0)
+            goto err_net;
 
         lkl_fd = kbox_lkl_openat(sysnrs, AT_FDCWD_LINUX, command, O_RDONLY, 0);
         if (lkl_fd < 0) {
