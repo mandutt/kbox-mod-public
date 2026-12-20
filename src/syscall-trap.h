@@ -73,6 +73,7 @@ struct kbox_trap_thread_state {
      * frames (SA_ONSTACK). */
     stack_t guest_altstack;
     int guest_altstack_valid;
+    int guest_altstack_on_stack;
 };
 
 /* Shared-LKL guest threads: serialize in-process dispatch and lazily bind
@@ -88,6 +89,8 @@ void *kbox_syscall_trap_thread_clone_trampoline(void);
 void kbox_syscall_trap_thread_arm_trampoline(void *tramp, uint64_t target);
 int kbox_syscall_trap_get_altstack(void *out);
 int kbox_syscall_trap_set_altstack(const void *in);
+int kbox_syscall_trap_altstack_on_stack(void);
+void kbox_syscall_trap_set_altstack_on_stack(int on);
 
 struct kbox_syscall_trap_runtime {
     struct kbox_supervisor_ctx *ctx;

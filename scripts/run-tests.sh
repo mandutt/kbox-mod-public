@@ -349,7 +349,7 @@ expect_success "umask-test" \
 echo ""
 echo "--- Guest test programs ---"
 
-for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test; do
+for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test signal-altstack-test; do
     if guest_has_test "$test_prog"; then
         # signal-test checks POSIX raise(): the handler must run before raise()
         # returns.  In supervisor mode the guest's tgkill(1, 1, sig) arrives as a
@@ -372,7 +372,7 @@ for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-
     fi
 done
 
-for _t in fdpath-modes-test sysdev-test pty-test procmagic-test opath-test ptyhost-test statfs-test pio-test pio-flags-test altstack-test; do
+for _t in fdpath-modes-test sysdev-test pty-test procmagic-test opath-test ptyhost-test statfs-test pio-test pio-flags-test altstack-test signal-altstack-test; do
     if guest_has_test "$_t"; then
         for _mode in trap rewrite; do
             expect_success "$_t-$_mode" \

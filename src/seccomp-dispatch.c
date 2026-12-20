@@ -318,10 +318,250 @@ static struct kbox_dispatch emulate_trap_rt_sigaltstack(
         if (rc < 0)
             return kbox_dispatch_errno(-rc);
     }
-    if (new_ptr != 0 && kbox_syscall_trap_set_altstack(&next) < 0)
-        return kbox_dispatch_errno(EIO);
+    if (new_ptr != 0) {
+        rc = kbox_syscall_trap_set_altstack(&next);
+        if (rc < 0)
+            return kbox_dispatch_errno(rc == -EPERM ? EPERM : EIO);
+    }
     return kbox_dispatch_value(0);
 }
+
+#if defined(__x86_64__)
+/* Guest signal-handler trampoline/restorer virtualization.
+ *
+ * In the in-process trap/rewrite runtimes the guest shares kbox's address
+ * space and the host per-thread alt stack is reserved for kbox's own SIGSYS
+ * frames.  Guest handlers with SA_ONSTACK must therefore run on the *virtual*
+ * guest altstack, not the host alt stack.  We install a host trampoline for
+ * such actions: the kernel delivers the trampoline on the guest's current
+ * stack (no host SA_ONSTACK), then it switches to the guest alt stack, calls
+ * the guest handler, and returns through the kernel's normal restorer.
+ */
+struct kbox_guest_sigact {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+};
+
+struct kbox_guest_sigwrap {
+    int active;
+    struct kbox_guest_sigact guest;
+};
+
+static struct kbox_guest_sigwrap g_guest_sigwrap[65];
+
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000UL
+#endif
+
+extern void kbox_guest_sig_restorer(void);
+extern void kbox_call_guest_handler(uint64_t handler, int signo, void *si,
+                                    void *uc, void *stack_top);
+
+__asm__(
+    ".text\n"
+    ".globl kbox_guest_sig_restorer\n"
+    ".type kbox_guest_sig_restorer,@function\n"
+    "kbox_guest_sig_restorer:\n"
+    "  mov $15, %rax\n"
+    "  syscall\n"
+    ".size kbox_guest_sig_restorer, .-kbox_guest_sig_restorer\n"
+    ".globl kbox_call_guest_handler\n"
+    ".type kbox_call_guest_handler,@function\n"
+    "kbox_call_guest_handler:\n"
+    "  push %rbp\n"
+    "  push %rbx\n"
+    "  push %r12\n"
+    "  push %r13\n"
+    "  push %r14\n"
+    "  push %r15\n"
+    "  mov %rsp, %rbx\n"
+    "  mov %rdi, %r12\n"
+    "  mov %esi, %r13d\n"
+    "  mov %rdx, %r14\n"
+    "  mov %rcx, %r15\n"
+    "  mov %r8, %r10\n"
+    "  andq $-16, %r10\n"
+    "  subq $16, %r10\n"
+    "  mov %rbx, (%r10)\n"
+    "  mov %r10, %rsp\n"
+    "  mov %r13d, %edi\n"
+    "  mov %r14, %rsi\n"
+    "  mov %r15, %rdx\n"
+    "  call *%r12\n"
+    "  mov (%rsp), %rsp\n"
+    "  pop %r15\n"
+    "  pop %r14\n"
+    "  pop %r13\n"
+    "  pop %r12\n"
+    "  pop %rbx\n"
+    "  pop %rbp\n"
+    "  ret\n"
+    ".size kbox_call_guest_handler, .-kbox_call_guest_handler\n");
+
+static long guest_sig_host_rt_sigaction(int sig, const void *act, void *old)
+{
+    return (long) kbox_syscall_trap_host_syscall6(
+        __NR_rt_sigaction, (uint64_t) sig, (uint64_t) (uintptr_t) act,
+        (uint64_t) (uintptr_t) old, 8, 0, 0);
+}
+
+static void kbox_guest_sig_trampoline(int signo, siginfo_t *si, void *uc)
+{
+    struct kbox_guest_sigwrap *slot;
+    uint64_t handler;
+    uint64_t flags;
+    stack_t ss;
+
+    if (signo <= 0 || signo >= 65)
+        return;
+    slot = &g_guest_sigwrap[signo];
+    if (!slot->active)
+        return;
+    handler = slot->guest.handler;
+    flags = slot->guest.flags;
+    if (flags & SA_RESETHAND) {
+        /* Host action was installed with SA_RESETHAND and is reset to default
+         * by the kernel after delivery; mirror that in guest-visible state. */
+        memset(&slot->guest, 0, sizeof(slot->guest));
+        slot->active = 0;
+    }
+    if (handler <= 1)
+        return;
+
+    if ((flags & SA_ONSTACK) &&
+        kbox_syscall_trap_get_altstack(&ss) == 0 &&
+        !(ss.ss_flags & (SS_DISABLE | SS_ONSTACK)) && ss.ss_sp &&
+        ss.ss_size >= 4096) {
+        char *top = (char *) ss.ss_sp + ss.ss_size;
+
+        kbox_syscall_trap_set_altstack_on_stack(1);
+        kbox_call_guest_handler(handler, signo, si, uc, top);
+        kbox_syscall_trap_set_altstack_on_stack(0);
+        return;
+    }
+    /* No usable guest alt stack (or already on it): call directly on the
+     * current stack.  The host action has no SA_ONSTACK, so this matches the
+     * stack the guest would see for a non-altstack delivery. */
+    if (flags & SA_SIGINFO) {
+        void (*fn)(int, void *, void *) =
+            (void (*)(int, void *, void *)) (uintptr_t) handler;
+        fn(signo, si, uc);
+    } else {
+        void (*fn)(int) = (void (*)(int)) (uintptr_t) handler;
+        fn(signo);
+    }
+}
+
+static int emulate_trap_rt_sigaction(const struct kbox_syscall_request *req,
+                                     struct kbox_supervisor_ctx *ctx,
+                                     struct kbox_dispatch *out)
+{
+    int sig = (int) to_c_long_arg(kbox_syscall_request_arg(req, 0));
+    uint64_t act_ptr = kbox_syscall_request_arg(req, 1);
+    uint64_t old_ptr = kbox_syscall_request_arg(req, 2);
+    size_t sigsetsize = (size_t) kbox_syscall_request_arg(req, 3);
+    struct kbox_guest_sigact newact;
+    struct kbox_guest_sigact oldact;
+    int wrapped;
+    int has_new = act_ptr != 0;
+    int want_wrap;
+    long rr;
+
+    if (sigsetsize != 8 || sig <= 0 || sig > 64 || sig == SIGSYS)
+        return 0;
+    wrapped = g_guest_sigwrap[sig].active;
+    if (has_new) {
+        int rc = guest_mem_read(ctx, kbox_syscall_request_pid(req), act_ptr,
+                                &newact, sizeof(newact));
+        if (rc < 0) {
+            *out = kbox_dispatch_errno(-rc);
+            return 1;
+        }
+    }
+    want_wrap = has_new && newact.handler > 1 &&
+                (newact.flags & (uint64_t) SA_ONSTACK) != 0;
+    if (!wrapped && !want_wrap)
+        return 0;
+
+    if (!has_new) {
+        /* Query: only intercepted while the action is wrapped. */
+        if (old_ptr != 0) {
+            int rc = guest_mem_write(ctx, kbox_syscall_request_pid(req),
+                                     old_ptr, &g_guest_sigwrap[sig].guest,
+                                     sizeof(oldact));
+            if (rc < 0) {
+                *out = kbox_dispatch_errno(-rc);
+                return 1;
+            }
+        }
+        *out = kbox_dispatch_value(0);
+        return 1;
+    }
+
+    if (wrapped) {
+        oldact = g_guest_sigwrap[sig].guest;
+    } else if (old_ptr != 0) {
+        rr = guest_sig_host_rt_sigaction(sig, NULL, &oldact);
+        if (rr < 0) {
+            *out = kbox_dispatch_errno((int) -rr);
+            return 1;
+        }
+    }
+
+    if (want_wrap) {
+        struct kbox_guest_sigact hostnew;
+
+        memset(&hostnew, 0, sizeof(hostnew));
+        hostnew.handler = (uint64_t) (uintptr_t) &kbox_guest_sig_trampoline;
+        hostnew.flags =
+            (newact.flags & ~((uint64_t) SA_ONSTACK | (uint64_t) SA_RESTORER)) |
+            (uint64_t) (SA_SIGINFO | SA_RESTORER);
+        hostnew.restorer = (uint64_t) (uintptr_t) &kbox_guest_sig_restorer;
+        hostnew.mask =
+            newact.mask & ~(1ULL << (unsigned) (SIGSYS - 1));
+        rr = guest_sig_host_rt_sigaction(sig, &hostnew, NULL);
+        if (rr < 0) {
+            *out = kbox_dispatch_errno((int) -rr);
+            return 1;
+        }
+        g_guest_sigwrap[sig].guest = newact;
+        g_guest_sigwrap[sig].active = 1;
+    } else {
+        /* Unwrap: install the guest's new action directly on the host. */
+        rr = guest_sig_host_rt_sigaction(sig, &newact, NULL);
+        if (rr < 0) {
+            *out = kbox_dispatch_errno((int) -rr);
+            return 1;
+        }
+        g_guest_sigwrap[sig].active = 0;
+        memset(&g_guest_sigwrap[sig].guest, 0,
+               sizeof(g_guest_sigwrap[sig].guest));
+    }
+
+    if (old_ptr != 0) {
+        int rc = guest_mem_write(ctx, kbox_syscall_request_pid(req), old_ptr,
+                                 &oldact, sizeof(oldact));
+        if (rc < 0) {
+            *out = kbox_dispatch_errno(-rc);
+            return 1;
+        }
+    }
+    *out = kbox_dispatch_value(0);
+    return 1;
+}
+#else
+static int emulate_trap_rt_sigaction(const struct kbox_syscall_request *req,
+                                     struct kbox_supervisor_ctx *ctx,
+                                     struct kbox_dispatch *out)
+{
+    (void) req;
+    (void) ctx;
+    (void) out;
+    return 0;
+}
+#endif
 
 struct kbox_fd_inject_ops {
     int (*addfd)(const struct kbox_supervisor_ctx *ctx,
@@ -11088,6 +11328,16 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
      */
 
     if (nr == h->rt_sigaction) {
+        if (request_uses_trap_signals(req)) {
+            struct kbox_dispatch sd;
+            if (emulate_trap_rt_sigaction(req, ctx, &sd)) {
+                int signo = (int) to_c_long_arg(
+                    kbox_syscall_request_arg(req, 0));
+                if (signo == 11 /* SIGSEGV */ || signo == 7 /* SIGBUS */)
+                    kbox_procmem_signal_changed();
+                return sd;
+            }
+        }
         if (request_uses_trap_signals(req) &&
             kbox_syscall_trap_signal_is_reserved(
                 (int) to_c_long_arg(kbox_syscall_request_arg(req, 0)))) {
