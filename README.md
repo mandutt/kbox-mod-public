@@ -42,11 +42,11 @@
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z100 기준)
+## 현재 상태 (z101 기준)
 
-- 커밋: `00009da1aff7` (`fix: skip identical resolv.conf rewrite in isolated requests`), README status `00002e3d677c`
-- 검증: WSL unit 300/300 + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + proot 샌드박스 soak NRUN=200/NKILL=100 PASS + proot 샌드박스 acceptance suite **126 passed, 0 failed, 0 skipped**
-- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100)
+- 커밋: `000072706815` (`fix: guard net socket hooks when --net is not initialized`), README status `0000180deb43`
+- 검증: WSL unit 10/10 (300/300) + WSL suite **61 passed, 0 failed, 42 skipped** + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + proot 샌드박스 soak NRUN=200/NKILL=100 PASS + proot 샌드박스 acceptance suite **126 passed, 0 failed, 0 skipped**
+- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101)
 - 참고: 잔여 keeper RSS 증가는 초기 LKL 페이지/버퍼 캐시 워밍업 후 plateau로 확인 (누수 아님)
 
 ## 빌드/사용

@@ -80,7 +80,11 @@ check: check-unit check-integration check-stress
 
 check-unit: $(TEST_TARGET)
 	@echo "  RUN     check-unit"
-	$(Q)./$(TEST_TARGET)
+	$(Q)if command -v setarch >/dev/null 2>&1 && setarch $$(uname -m) -R true >/dev/null 2>&1; then \
+		setarch $$(uname -m) -R ./$(TEST_TARGET); \
+	else \
+		./$(TEST_TARGET); \
+	fi
 
 # Unit tests are built WITHOUT linking LKL.
 # We define LKL stubs for functions referenced by test support code.

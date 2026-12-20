@@ -1685,6 +1685,9 @@ int kbox_net_is_active(void)
 
 int kbox_net_register_socket(int lkl_fd, int supervisor_fd, int sock_type)
 {
+    if (!g_cur_net)
+        return -1;
+
     /* Reserve a slot synchronously under the lock. This prevents the race where
      * multiple callers see the same free slot before the event loop drains the
      * command pipe.
@@ -1722,6 +1725,12 @@ int kbox_net_register_socket(int lkl_fd, int supervisor_fd, int sock_type)
 
 void kbox_net_deregister_socket(int lkl_fd)
 {
+    /* fd-table teardown calls this for any live LKL fd, including runs
+     * without --net where g_cur_net is NULL; there is no shadow socket or
+     * wakeup pipe to update in that case. */
+    if (!g_cur_net)
+        return;
+
     /* Close supervisor_fd and mark inactive under the lock.
      * If the event loop has this FD in its current pollfd[] snapshot, poll()
      * sees POLLNVAL which is handled like POLLHUP (benign). This is safer than
