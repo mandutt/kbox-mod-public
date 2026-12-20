@@ -4046,7 +4046,7 @@ static int virtual_proc_maps_content(const struct kbox_supervisor_ctx *ctx,
         if (l > 0 && line[l - 1] == '\n')
             line[--l] = '\0';
         if (strstr(line, "memfd:lkl") || strstr(line, "kbox-build") ||
-            strstr(line, "/home/container") || strstr(line, "/opt/kbox"))
+            strstr(line, "/var/lib/kbox") || strstr(line, "/opt/kbox"))
             keep = 0;
         if (keep && !strstr(line, "kbox-shadow")) {
             slash = strchr(line, '/');
@@ -6877,7 +6877,7 @@ static struct kbox_dispatch forward_statfs(
 
 /* forward_fstatfs.  Virtual FDs have no host descriptor, so CONTINUE handed the
  * host kernel a number that does not exist there and every fstatfs() came back
- * EBADF (measured with lockprobe on WSL and Altare).  Answer from LKL instead.
+ * EBADF (measured with lockprobe on WSL and proot sandbox).  Answer from LKL instead.
  */
 static struct kbox_dispatch forward_fstatfs(
     const struct kbox_syscall_request *req,
@@ -7149,7 +7149,7 @@ int dup_tracee_fd(pid_t pid, int tracee_fd)
 }
 
 /* Temporary duplicate of a tracee pipe/file fd via /proc for mixed poll.
- * Works where pidfd_getfd is blocked (Altare). The opened mode selects the
+ * Works where pidfd_getfd is blocked (proot sandbox). The opened mode selects the
  * pipe direction: O_WRONLY only when the caller polls for POLLOUT alone.
  */
 static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
@@ -7192,7 +7192,7 @@ static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
     return open(path, flags);
 }
 
-/* Duplicate a tracee host fd without pidfd_getfd (blocked on Altare).
+/* Duplicate a tracee host fd without pidfd_getfd (blocked on proot sandbox).
  * Order: pidfd_getfd -> supervisor sup_fd dup -> /proc/<pid>/fd open.
  * Returns a new supervisor fd (caller closes) or negative errno.
  */
