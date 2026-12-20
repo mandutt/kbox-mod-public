@@ -1348,13 +1348,34 @@ static int kbox_net_configure_at(int slot, const struct kbox_sysnrs *sysnrs)
     net_sysnrs = sysnrs;
     kbox_net_transition(KBOX_NET_CONFIGURING);
 
-    /* Write /etc/resolv.conf. */
-    long fd = kbox_lkl_openat(sysnrs, AT_FDCWD_LINUX, "/etc/resolv.conf",
-                              0x241 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
-    if (fd >= 0) {
-        const char *resolv = "nameserver " DNS_IP_STR "\n";
-        kbox_lkl_write(sysnrs, fd, resolv, (long) strlen(resolv));
-        kbox_lkl_close(sysnrs, fd);
+    /* Write /etc/resolv.conf only if its content differs.  Isolated
+     * requests call configure_at per request; rewriting the same file every
+     * time dirties ext4/jbd2 pages whose page cache grows (~12 KB/request in
+     * LKL) because the shared keeper rarely hits memory pressure. */
+    {
+        static const char resolv[] = "nameserver " DNS_IP_STR "\n";
+        char cur[64];
+        int need_write = 1;
+        long rfd = kbox_lkl_openat(sysnrs, AT_FDCWD_LINUX, "/etc/resolv.conf",
+                                   O_RDONLY, 0);
+        if (rfd >= 0) {
+            long rn = kbox_lkl_read(sysnrs, rfd, cur, (long) sizeof(cur));
+            kbox_lkl_close(sysnrs, rfd);
+            if (rn == (long) (sizeof(resolv) - 1) &&
+                memcmp(cur, resolv, (size_t) rn) == 0)
+                need_write = 0;
+        }
+        if (need_write) {
+            long fd = kbox_lkl_openat(sysnrs, AT_FDCWD_LINUX,
+                                      "/etc/resolv.conf",
+                                      0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
+                                      0644);
+            if (fd >= 0) {
+                kbox_lkl_write(sysnrs, fd, resolv,
+                               (long) (sizeof(resolv) - 1));
+                kbox_lkl_close(sysnrs, fd);
+            }
+        }
     }
 
     /* Configure the interface using ioctl-based API via raw lkl_syscall. The
