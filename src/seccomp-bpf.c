@@ -651,8 +651,12 @@ static int install_seccomp_filter(
     ret = syscall(__NR_seccomp, KBOX_SECCOMP_SET_MODE_FILTER, filter_flags,
                   &prog);
     if (ret < 0) {
-        fprintf(stderr, "kbox: seccomp(SET_MODE_FILTER, 0x%x) failed: %s\n",
-                filter_flags, strerror(errno));
+        /* On pre-5.19 kernels WAIT_KILLABLE_RECV is unknown (EINVAL); the
+         * listener caller retries without it.  Suppress the transient error. */
+        if (!(filter_flags & KBOX_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) ||
+            errno != EINVAL)
+            fprintf(stderr, "kbox: seccomp(SET_MODE_FILTER, 0x%x) failed: %s\n",
+                    filter_flags, strerror(errno));
         return -1;
     }
 
@@ -665,9 +669,16 @@ int kbox_install_seccomp_listener(const struct kbox_host_nrs *h)
     size_t count = 0;
     if (kbox_syscall_trap_host_syscall_range(&allow_range) == 0)
         count = 1;
-    return install_seccomp_filter(h, KBOX_SECCOMP_RET_USER_NOTIF,
-                                  KBOX_SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                                  count ? &allow_range : NULL, count);
+    int ret = install_seccomp_filter(
+        h, KBOX_SECCOMP_RET_USER_NOTIF,
+        KBOX_SECCOMP_FILTER_FLAG_NEW_LISTENER |
+            KBOX_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+        count ? &allow_range : NULL, count);
+    if (ret < 0 && errno == EINVAL)
+        ret = install_seccomp_filter(h, KBOX_SECCOMP_RET_USER_NOTIF,
+                                     KBOX_SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                                     count ? &allow_range : NULL, count);
+    return ret;
 }
 
 int kbox_install_seccomp_trap(const struct kbox_host_nrs *h)

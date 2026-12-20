@@ -11346,6 +11346,29 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
      */
 
     if (nr == h->rt_sigaction) {
+        /* In seccomp mode the vpid interp relies on its SIGSYS handler plus a
+         * TRAP-only filter.  Letting a guest replace SIGSYS with SIG_IGN or
+         * SIG_DFL leaves that filter alive with no handler, so the next vpid
+         * trap kills the process with SIGSYS.  Keep the host handler intact
+         * (trap/rewrite mode already reserves SIGSYS and denies the change). */
+        if (req->source == KBOX_SYSCALL_SOURCE_SECCOMP &&
+            to_c_long_arg(kbox_syscall_request_arg(req, 0)) == SIGSYS) {
+            uint64_t actp = kbox_syscall_request_arg(req, 1);
+            if (actp != 0) {
+                uint64_t handler = ~(uint64_t) 0;
+                if (guest_mem_read(ctx, kbox_syscall_request_pid(req), actp,
+                                   &handler, sizeof(handler)) < 0)
+                    return kbox_dispatch_errno(EFAULT);
+                if (handler == 0 || handler == 1) {
+                    if (ctx->verbose)
+                        fprintf(stderr,
+                                "kbox: reserved SIGSYS handler change denied "
+                                "(pid=%u source=%d)\n",
+                                kbox_syscall_request_pid(req), req->source);
+                    return kbox_dispatch_errno(EPERM);
+                }
+            }
+        }
         if (request_uses_trap_signals(req)) {
             struct kbox_dispatch sd;
             if (emulate_trap_rt_sigaction(req, ctx, &sd)) {

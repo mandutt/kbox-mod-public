@@ -42,7 +42,7 @@
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z120 기준)
+## 현재 상태 (z123 기준)
 
 - 커밋: `000084c304b5` (`refactor: add per-process state slots for shared-LKL trap/rewrite`), README status `00001872bfe8`
 - 검증: WSL unit **305/305** + WSL bench suite **63 passed, 0 failed, 43 skipped** + WSL full 이미지 suite 총 182케이스(WSL host kernel 차이 `peercred-scm-test` 및 외부 네트워크 flake `net-wget-external` 제외 PASS, proot 샌드박스 6.8은 182/0/0 (supervisor-VM 17케이스 + supervisor-auto 4케이스 포함)) + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **182 passed, 0 failed, 0 skipped** + proot 샌드박스 soak NRUN=200/NKILL=100 PASS + `--net` wget 30/30
@@ -65,7 +65,7 @@
 ## 남은 한계
 
 - LKL SMP 미지원(단일 CPU/BKL 모델, dispatch 직렬화)
-- z120 kboxd pipeline crash 수정: LKL ERESTART*(512~516) → seccomp USER_NOTIF 응답이 kernel restart_syscall(219)를 유발해 unknown ENOSYS가 agent poll을 죽이던 문제; `build_response()` ERESTART*→EINTR + `__NR_restart_syscall` fallback EINTR; `restart-eintr-test` 추가; kboxd pipeline/동시 redirect 정상(kbox_restarts=0), suite 195/0/0, soak PASS. z119 thread-filter audit: shared-LKL에서 guest는 filtered 단일 thread, keeper/guard는 별도 프로세스로 unfiltered; non-shared trap/rewrite는 같은 mm에 runtime-less LKL helper threads 포함. trap/rewrite는 in-process 모델상 적대적 guest의 host mm 변조까지 격리하지 않으며 강한 격리는 seccomp supervisor가 담당. `KBOX_TSYNC=1`은 helper thread에도 filter를 씌우지만 runtime-less SIGSYS handler가 host_syscall로 처리하므로 근본 해결책은 아니다.
+- z123 supervisor self-signal/SIGSYS 보호: `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`(EINVAL 시 NEW_LISTENER fallback)로 응답 전 non-fatal signal 보류 → raise/tkill/tgkill self-signal 무결성; seccomp 모드 guest `sigaction(SIGSYS, SIG_IGN|SIG_DFL)` EPERM으로 vpid TRAP handler 보호; signal-test supervisor 30/30, suite 195/0/0, soak PASS, kboxd pipeline/동시 redirect 정상. z120 kboxd pipeline crash 수정: LKL ERESTART*(512~516) → seccomp USER_NOTIF 응답이 kernel restart_syscall(219)를 유발해 unknown ENOSYS가 agent poll을 죽이던 문제; `build_response()` ERESTART*→EINTR + `__NR_restart_syscall` fallback EINTR; `restart-eintr-test` 추가; kboxd pipeline/동시 redirect 정상(kbox_restarts=0), suite 195/0/0, soak PASS. z119 thread-filter audit: shared-LKL에서 guest는 filtered 단일 thread, keeper/guard는 별도 프로세스로 unfiltered; non-shared trap/rewrite는 같은 mm에 runtime-less LKL helper threads 포함. trap/rewrite는 in-process 모델상 적대적 guest의 host mm 변조까지 격리하지 않으며 강한 격리는 seccomp supervisor가 담당. `KBOX_TSYNC=1`은 helper thread에도 filter를 씌우지만 runtime-less SIGSYS handler가 host_syscall로 처리하므로 근본 해결책은 아니다.
 - true `CLONE_VM` P2(trap/rewrite)는 vfork exit까지 구현했으나 in-process runtime의 vfork child exec는 ENOTSUP(COW+sync-back fallback 유지). P3/P4에서 exec-capable shared-LKL은 supervisor-VM(memfd execveat handoff, default auto)로 지원한다. trap/rewrite `KBOX_CLONE_VM` default는 off이며 exit-only `auto|require` opt-in이다.
 - guest `SA_ONSTACK` 신호 핸들러는 z106/z107 trampoline/restorer 가상화로 guest altstack에서 실행됨. 비동기 신호와 dispatch 중 동기 self-signal(trap: block+`rt_sigreturn` defer, rewrite: `fs_leave` deferred 전달 + shadow sigmask) 모두 guest stack/FS에서 guest handler가 실행됨(z108 depth-8 동일/교대 signal 중첩 검증, x86_64 trampoline)
 - 외부 SIGKILL fork-window FD 상속은 default auto ptrace + pending-parent early child stop fallback으로 보강됨(z110). 단, 상위 tracer/권한 문제로 `PTRACE_SEIZE`가 불가능해 legacy fork-watch로 fallback된 환경에서는 종전 타이밍 한계가 남음

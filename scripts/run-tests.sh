@@ -396,17 +396,6 @@ for test_prog in dup-test clock-test signal-test signal-safety-test restart-eint
             done
             continue
         fi
-        # signal-test checks POSIX raise(): the handler must run before raise()
-        # returns.  In supervisor mode the guest's tgkill(1, 1, sig) arrives as a
-        # USER_NOTIF request, and delivering that signal invalidates the
-        # notification it belongs to, so raise() intermittently returns EINTR
-        # (measured ~50%).  Trap mode dispatches on the guest's own thread, which
-        # makes delivery synchronous; the test does not fork or exec.
-        if [ "$test_prog" = "signal-test" ]; then
-            expect_success "$test_prog" \
-                "$KBOX" -S "$ROOTFS" --syscall-mode trap -- "/opt/tests/${test_prog}"
-            continue
-        fi
         # vfork/posix_spawn suspension semantics are now verified in the default
         # seccomp supervisor too (vpid interp/shim vfork emulation).
         expect_success "$test_prog" \
