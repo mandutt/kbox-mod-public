@@ -10,7 +10,33 @@
 
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/personality.h>
+#endif
+
 #define MAX_TESTS 512
+
+#ifdef __linux__
+/* Loader tests use fixed high virtual addresses. When the test-runner is
+ * built with ASan/UBSan, ASLR can place the sanitizer shadow reservation over
+ * those addresses and make mmap(MAP_FIXED_NOREPLACE) return EEXIST. Re-exec
+ * once with ASLR disabled before the sanitizer re-initializes its layout. */
+static void test_runner_disable_aslr(int argc, char **argv)
+{
+    int cur;
+
+    if (getenv("KBOX_UNIT_NO_ASLR_REEXEC"))
+        return;
+    cur = personality((unsigned long) -1);
+    if (cur == -1 || (cur & ADDR_NO_RANDOMIZE))
+        return;
+    if (personality((unsigned long) cur | ADDR_NO_RANDOMIZE) == -1)
+        return;
+    setenv("KBOX_UNIT_NO_ASLR_REEXEC", "1", 1);
+    (void) argc;
+    execv("/proc/self/exe", argv);
+}
+#endif
 
 struct test_entry {
     const char *name;
@@ -117,6 +143,9 @@ extern void test_rewrite_init(void);
 
 int main(int argc, char *argv[])
 {
+#ifdef __linux__
+    test_runner_disable_aslr(argc, argv);
+#endif
     (void) argc;
     (void) argv;
 

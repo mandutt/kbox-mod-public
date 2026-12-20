@@ -5,6 +5,7 @@
  * forwarding fix poll() returned ENOSYS/-1 for them.  A regular file in the
  * LKL file system is always readable, so poll() must report POLLIN.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

@@ -228,6 +228,16 @@ expect_output "dup-via-shell" "hello" \
 expect_output "fd-redirect-isolation" "400 total" \
     "$KBOX" -S "$ROOTFS" -- /bin/sh -c "rm -f /tmp/kbox-pa /tmp/kbox-pb; (exec >/tmp/kbox-pa; i=0; while [ \$i -lt 200 ]; do echo A\$i; i=\$((i+1)); done) & (exec >/tmp/kbox-pb; i=0; while [ \$i -lt 200 ]; do echo B\$i; i=\$((i+1)); done) & wait; wc -l /tmp/kbox-pa /tmp/kbox-pb"
 
+# Non-net teardown regression: fd-table destroy used to dereference the
+# per-thread SLIRP instance when --net was never initialized.  The proot sandbox
+# wrapper honors KBOX_TEST_NO_NET=1 to omit its default --net flag.
+expect_output "teardown-nonet-redirect" "2" \
+    env KBOX_TEST_NO_NET=1 "$KBOX" -S "$ROOTFS" -- /bin/sh -c "rm -f /tmp/nn && echo a > /tmp/nn && echo b >> /tmp/nn && wc -l < /tmp/nn"
+if guest_has_test "exec-cloexec-test"; then
+    expect_success "exec-cloexec-test-nonet" \
+        env KBOX_TEST_NO_NET=1 "$KBOX" -S "$ROOTFS" -- /opt/tests/exec-cloexec-test
+fi
+
 # Rapidly exiting background children + wait race busybox ash's
 # sigprocmask2()/sigsuspend() loop.  rt_sigprocmask must not go through
 # seccomp user-notification (EINTR leaves the shell with all signals blocked).
