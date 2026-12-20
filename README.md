@@ -65,7 +65,7 @@
 ## 남은 한계
 
 - LKL SMP 미지원(단일 CPU/BKL 모델, dispatch 직렬화)
-- true `CLONE_VM` vfork P2/P3 미구현(COW fork + writable ELF/동적 mm/VMA/stack sync-back 에뮬레이션 유지). P1 slot 인프라와 per-process mutable 상태 이동은 완료했고, P2 진입 전 `ctx`/`fd_table`/path cache deep-clone, launch stack runtime의 slot 소유 이전, slot current pointer의 host TLS 전환, procmem 상태 이동이 남음
+- true `CLONE_VM` P2(trap/rewrite)는 vfork exit까지 구현했으나 in-process runtime의 vfork child exec는 ENOTSUP(COW+sync-back fallback 유지). P3/P4에서 exec-capable shared-LKL은 supervisor-VM(memfd execveat handoff, default auto)로 지원한다. trap/rewrite `KBOX_CLONE_VM` default는 off이며 exit-only `auto|require` opt-in이다.
 - guest `SA_ONSTACK` 신호 핸들러는 z106/z107 trampoline/restorer 가상화로 guest altstack에서 실행됨. 비동기 신호와 dispatch 중 동기 self-signal(trap: block+`rt_sigreturn` defer, rewrite: `fs_leave` deferred 전달 + shadow sigmask) 모두 guest stack/FS에서 guest handler가 실행됨(z108 depth-8 동일/교대 signal 중첩 검증, x86_64 trampoline)
 - 외부 SIGKILL fork-window FD 상속은 default auto ptrace + pending-parent early child stop fallback으로 보강됨(z110). 단, 상위 tracer/권한 문제로 `PTRACE_SEIZE`가 불가능해 legacy fork-watch로 fallback된 환경에서는 종전 타이밍 한계가 남음
 - proot 샌드박스/플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
