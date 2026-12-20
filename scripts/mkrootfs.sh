@@ -177,6 +177,17 @@ if [ -d "$GUEST_DIR" ]; then
             cp "$prog" "${STAGING}/opt/tests/"
         fi
     done
+    # Guest-side runtime helpers expected at /usr/lib by kbox:
+    #   libkbox_vpid.so        dynamic vPID/SO_PEERCRED/SCM sendmsg shim
+    #   libkbox_vpid_interp    static-ELF vPID interpreter
+    #   libkbox_scriptwrap     freestanding shebang argv[0] wrapper
+    mkdir -p "${STAGING}/usr/lib"
+    for helper in libkbox_vpid.so libkbox_vpid_interp libkbox_scriptwrap; do
+        if [ -f "$GUEST_DIR/$helper" ]; then
+            cp "$GUEST_DIR/$helper" "${STAGING}/usr/lib/$helper"
+            chmod 755 "${STAGING}/usr/lib/$helper"
+        fi
+    done
 fi
 
 # Inject stress test programs (pre-compiled static binaries).

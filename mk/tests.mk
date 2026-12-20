@@ -65,6 +65,17 @@ TEST_TARGET  = tests/unit/test-runner
 GUEST_DIR    = tests/guest
 GUEST_SRCS   = $(wildcard $(GUEST_DIR)/*-test.c)
 GUEST_BINS   = $(GUEST_SRCS:.c=)
+# Guest test binaries and guest-side helpers target musl static when available
+# (the proot sandbox rootfs uses musl; glibc-static binaries hide compatibility issues
+# and are ~20x larger). Fall back to the host compiler when musl-gcc is absent.
+GUEST_CC     := $(shell command -v musl-gcc 2>/dev/null || true)
+ifeq ($(GUEST_CC),)
+GUEST_CC     := $(CC)
+endif
+VPID_SHIM     = $(GUEST_DIR)/libkbox_vpid.so
+VPID_INTERP   = $(GUEST_DIR)/libkbox_vpid_interp
+SCRIPTWRAP    = $(GUEST_DIR)/libkbox_scriptwrap
+GUEST_HELPERS = $(VPID_SHIM) $(VPID_INTERP) $(SCRIPTWRAP)
 
 # Stress test programs (compiled statically, run inside kbox)
 STRESS_DIR   = tests/stress
@@ -106,11 +117,25 @@ check-stress: $(TARGET) stress-bins $(ROOTFS)
 # These are cross-compiled on Linux and placed into the rootfs.
 # They must be statically linked and cannot use sanitizers.
 
-guest-bins: $(GUEST_BINS)
+guest-bins: $(GUEST_BINS) $(GUEST_HELPERS)
 
 $(GUEST_DIR)/%-test: $(GUEST_DIR)/%-test.c
 	@echo "  CC      $<"
-	$(Q)$(CC) -std=gnu11 -Wall -Wextra -O2 -static -o $@ $<
+	$(Q)$(GUEST_CC) -std=gnu11 -Wall -Wextra -O2 -static -o $@ $<
+
+$(VPID_SHIM): tools/kbox_vpid.c src/vpid.h
+	@echo "  CC      $@"
+	$(Q)$(GUEST_CC) -shared -fPIC -O2 -Wall -Wextra -I src -o $@ $<
+
+$(VPID_INTERP): tools/kbox_vpid_interp.c src/vpid.h
+	@echo "  CC      $@"
+	$(Q)$(GUEST_CC) -nostdlib -pie -fPIE -fno-stack-protector -fno-builtin -O2 -I src \
+		-Wl,-e,_start -Wl,--no-dynamic-linker -o $@ $<
+
+$(SCRIPTWRAP): tools/kbox_scriptwrap.c
+	@echo "  CC      $@"
+	$(Q)$(CC) -nostdlib -static -no-pie -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -Os -Wl,-e,_start -o $@ $<
 
 stress-bins: $(STRESS_BINS)
 
@@ -122,7 +147,7 @@ $(STRESS_DIR)/%: $(STRESS_DIR)/%.c
 
 rootfs: $(ROOTFS)
 
-$(ROOTFS): scripts/mkrootfs.sh scripts/alpine-sha256.txt $(GUEST_BINS) $(STRESS_BINS)
+$(ROOTFS): scripts/mkrootfs.sh scripts/alpine-sha256.txt $(GUEST_BINS) $(GUEST_HELPERS) $(STRESS_BINS)
 	@echo "  GEN     $@"
 	$(Q)ALPINE_ARCH=$(ARCH) ./scripts/mkrootfs.sh
 

@@ -42,11 +42,11 @@
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z104 기준)
+## 현재 상태 (z105 기준)
 
-- 커밋: `00004675b644` (`fix: virtualize guest sigaltstack in trap/rewrite runtimes`), README status `00009ce9b147`
-- 검증: WSL unit 301/301 + WSL suite **63 passed, 0 failed, 43 skipped** + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + WSL shared trap/rewrite altstack vfork stack_local=77 + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **131 passed, 0 failed, 0 skipped** + proot 샌드박스 soak NRUN=200/NKILL=100 PASS
-- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102), vPID 테이블 상한 1024→4096 + 용량 unit test (z103), guest `sigaltstack` 가상화(trap/rewrite thread별 guest 상태, host alt stack 보호, 3모드 테스트) (z104)
+- 커밋: `000076c55fee` (`build: make guest test binaries musl-first and build guest helpers`), README status `0000ca84147f`
+- 검증: WSL unit 301/301 + WSL bench suite **63 passed, 0 failed, 43 skipped** + WSL full 이미지 suite **130 passed, 1 failed, 0 skipped**(musl 테스트 + guest helper 주입; 남은 1건은 WSL2 6.18 host kernel `peercred-scm-test` 차이, proot 샌드박스 6.8은 PASS) + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + WSL shared trap/rewrite altstack vfork stack_local=77 + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **131 passed, 0 failed, 0 skipped** + proot 샌드박스 soak NRUN=200/NKILL=100 PASS
+- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102), vPID 테이블 상한 1024→4096 + 용량 unit test (z103), guest `sigaltstack` 가상화(trap/rewrite thread별 guest 상태, host alt stack 보호, 3모드 테스트) (z104), guest 테스트 musl-first 빌드 + vPID shim/interp/scriptwrap 빌드·rootfs 설치 (z105)
 - 참고: 잔여 keeper RSS 증가는 초기 LKL 페이지/버퍼 캐시 워밍업 후 plateau로 확인 (누수 아님)
 
 ## 빌드/사용
@@ -65,10 +65,11 @@
 ## 남은 한계
 
 - LKL SMP 미지원(단일 CPU/BKL 모델, dispatch 직렬화)
-- true `CLONE_VM` vfork 미구현(COW fork + ELF writable 영역 동기화)
-- 외부 SIGKILL fork-window FD 상속 등 일부 엣지 케이스
-- proot 기반 제약 환경의 플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
-- WSL `check-unit`은 ASan shadow와 고정 주소 로더 테스트의 충돌을 피하도록 `setarch -R`로 실행하며, WSL suite 기존 `exit=139` 3건은 z101에서 수정됨 (proot 샌드박스 suite 126/0/0 기준 검증)
+- true `CLONE_VM` vfork 미구현(COW fork + writable ELF/동적 mm/VMA/stack sync-back 에뮬레이션)
+- guest `SA_ONSTACK` 신호 핸들러는 kbox 내부 alt stack에서 실행됨(가상 guest altstack으로의 신호 전달 전환은 미구현)
+- 외부 SIGKILL fork-window FD 상속은 `sigkill-inherit-test`로 검증되지만 극단 타이밍까지 완전 보증하지는 않음
+- proot 샌드박스/플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
+- WSL full 테스트 이미지는 musl 게스트 테스트 + `libkbox_vpid.so`/`libkbox_vpid_interp`/`libkbox_scriptwrap` 주입 후 130/1이며, 남은 1건(`peercred-scm-test`)은 WSL2 6.18 host kernel 차이로 분류. WSL `check-unit`은 `setarch -R`/self-reexec로 ASan ASLR 충돌을 피함
 
 ## 라이선스
 

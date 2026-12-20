@@ -105,7 +105,7 @@ clean:
 	@echo "  CLEAN"
 	$(Q)rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) $(TEST_TARGET) $(TEST_DIR)/*.o
 	$(Q)rm -f src/*.o src/*.d src/web-assets.c
-	$(Q)rm -f $(GUEST_BINS) $(STRESS_BINS)
+	$(Q)rm -f $(GUEST_BINS) $(GUEST_HELPERS) $(STRESS_BINS)
 
 distclean: clean
 	@echo "  CLEAN   distclean"
