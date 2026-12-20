@@ -89,6 +89,12 @@ struct runtime_collect_ctx {
 
 #define active_rewrite_runtime (kbox_state_slot_get()->active_rewrite_runtime)
 uint64_t kbox_rewrite_child_sp;
+/* Guest callee-saved registers captured by the x86_64 rewrite entries for the
+ * true CLONE_VM vfork bootstrap (single-threaded vfork path). */
+uint64_t kbox_rewrite_guest_rbx, kbox_rewrite_guest_rbp;
+uint64_t kbox_rewrite_guest_r12, kbox_rewrite_guest_r13;
+uint64_t kbox_rewrite_guest_r14, kbox_rewrite_guest_r15;
+uint64_t kbox_rewrite_guest_entry_kind;
 
 static inline struct kbox_rewrite_runtime *load_active_rewrite_runtime(void)
 {
@@ -269,6 +275,13 @@ __asm__(
     ".globl kbox_syscall_rewrite_x86_64_entry\n"
     ".type kbox_syscall_rewrite_x86_64_entry,@function\n"
     "kbox_syscall_rewrite_x86_64_entry:\n"
+    "movq $1, kbox_rewrite_guest_entry_kind(%rip)\n"
+    "mov %rbx, kbox_rewrite_guest_rbx(%rip)\n"
+    "mov %rbp, kbox_rewrite_guest_rbp(%rip)\n"
+    "mov %r12, kbox_rewrite_guest_r12(%rip)\n"
+    "mov %r13, kbox_rewrite_guest_r13(%rip)\n"
+    "mov %r14, kbox_rewrite_guest_r14(%rip)\n"
+    "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "mov (%rsp), %r11\n"
     "sub $360, %rsp\n"
     "mov %rdi, 8(%rsp)\n"
@@ -376,6 +389,13 @@ __asm__(
     ".globl kbox_syscall_rewrite_x86_64_wrapper_entry\n"
     ".type kbox_syscall_rewrite_x86_64_wrapper_entry,@function\n"
     "kbox_syscall_rewrite_x86_64_wrapper_entry:\n"
+    "movq $2, kbox_rewrite_guest_entry_kind(%rip)\n"
+    "mov %rbx, kbox_rewrite_guest_rbx(%rip)\n"
+    "mov %rbp, kbox_rewrite_guest_rbp(%rip)\n"
+    "mov %r12, kbox_rewrite_guest_r12(%rip)\n"
+    "mov %r13, kbox_rewrite_guest_r13(%rip)\n"
+    "mov %r14, kbox_rewrite_guest_r14(%rip)\n"
+    "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "sub $360, %rsp\n"
     "mov %rdi, 8(%rsp)\n"
     "mov %rsi, 16(%rsp)\n"
@@ -450,6 +470,13 @@ __asm__(
     ".globl kbox_syscall_rewrite_x86_64_pair_entry\n"
     ".type kbox_syscall_rewrite_x86_64_pair_entry,@function\n"
     "kbox_syscall_rewrite_x86_64_pair_entry:\n"
+    "movq $3, kbox_rewrite_guest_entry_kind(%rip)\n"
+    "mov %rbx, kbox_rewrite_guest_rbx(%rip)\n"
+    "mov %rbp, kbox_rewrite_guest_rbp(%rip)\n"
+    "mov %r12, kbox_rewrite_guest_r12(%rip)\n"
+    "mov %r13, kbox_rewrite_guest_r13(%rip)\n"
+    "mov %r14, kbox_rewrite_guest_r14(%rip)\n"
+    "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "mov %rsp, %r11\n"
     "lea -0x200(%rsp), %rsp\n"
     "and $-16, %rsp\n"
@@ -563,6 +590,13 @@ __asm__(
     ".globl kbox_syscall_rewrite_x86_64_replay_entry\n"
     ".type kbox_syscall_rewrite_x86_64_replay_entry,@function\n"
     "kbox_syscall_rewrite_x86_64_replay_entry:\n"
+    "movq $4, kbox_rewrite_guest_entry_kind(%rip)\n"
+    "mov %rbx, kbox_rewrite_guest_rbx(%rip)\n"
+    "mov %rbp, kbox_rewrite_guest_rbp(%rip)\n"
+    "mov %r12, kbox_rewrite_guest_r12(%rip)\n"
+    "mov %r13, kbox_rewrite_guest_r13(%rip)\n"
+    "mov %r14, kbox_rewrite_guest_r14(%rip)\n"
+    "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "mov %rsp, %r11\n"
     "lea -0x200(%rsp), %rsp\n"
     "and $-16, %rsp\n"
@@ -5077,6 +5111,75 @@ int64_t kbox_syscall_rewrite_aarch64_dispatch(uint64_t origin_addr,
 #define g_rw_vfork_frame_saved (kbox_state_slot_get()->rw_vfork_frame_saved)
 #define g_rw_vfork_frame_len (kbox_state_slot_get()->rw_vfork_frame_len)
 #define g_rw_vfork_need_caller_frame (kbox_state_slot_get()->rw_vfork_need_caller_frame)
+
+int kbox_rewrite_clone_vm_capture_guest(struct kbox_clone_vm_guest_regs *out)
+{
+    unsigned char *addr = g_rw_vfork_frame_addr;
+    unsigned char *f;
+    uint32_t mxcsr = 0x1f80;
+
+    if (!out || !addr)
+        return -1;
+    f = addr + 64;
+    memset(out, 0, sizeof(*out));
+    memcpy(&out->rdi, f + 8, 8);
+    memcpy(&out->rsi, f + 16, 8);
+    memcpy(&out->rdx, f + 24, 8);
+    memcpy(&out->r10, f + 32, 8);
+    memcpy(&out->r8, f + 40, 8);
+    memcpy(&out->r9, f + 48, 8);
+    out->rax = 0;
+    out->rbx = kbox_rewrite_guest_rbx;
+    out->rbp = kbox_rewrite_guest_rbp;
+    out->r12 = kbox_rewrite_guest_r12;
+    out->r13 = kbox_rewrite_guest_r13;
+    out->r14 = kbox_rewrite_guest_r14;
+    out->r15 = kbox_rewrite_guest_r15;
+    {
+        uint64_t v56 = 0, v80 = 0, v360 = 0, v344 = 0;
+        memcpy(&v56, f + 56, 8);
+        memcpy(&v80, f + 80, 8);
+        memcpy(&v360, f + 360, 8);
+        memcpy(&v344, f + 344, 8);
+        switch (kbox_rewrite_guest_entry_kind) {
+        case 1: /* normal entry */
+            out->rip = v56;
+            out->rsp = (uint64_t) (uintptr_t) (f + 368);
+            break;
+        case 2: /* wrapper entry */
+            out->rip = v360;
+            out->rsp = (uint64_t) (uintptr_t) (f + 368);
+            break;
+        case 3: /* pair entry */
+            out->rip = v56 + 7;
+            out->rsp = v80;
+            break;
+        case 4: /* replay entry */
+            out->rip = v344;
+            out->rsp = v80;
+            break;
+        default:
+            return -1;
+        }
+    }
+    out->eflags = 0x202;
+    memcpy(out->fx + 24, &mxcsr, 4);
+    memcpy(out->fx + 160, f + 88, 256);
+    return 0;
+}
+
+static struct kbox_rewrite_runtime
+    g_rewrite_clone_vm_runtimes[KBOX_STATE_SLOT_MAX];
+
+struct kbox_rewrite_runtime *kbox_rewrite_clone_vm_prepare(int slot_index)
+{
+    struct kbox_rewrite_runtime *parent = load_active_rewrite_runtime();
+
+    if (!parent || slot_index <= 0 || slot_index >= KBOX_STATE_SLOT_MAX)
+        return NULL;
+    g_rewrite_clone_vm_runtimes[slot_index] = *parent;
+    return &g_rewrite_clone_vm_runtimes[slot_index];
+}
 
 void kbox_rewrite_vfork_guest_frame_snapshot(void)
 {

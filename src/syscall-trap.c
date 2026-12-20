@@ -616,10 +616,12 @@ __attribute__((no_stack_protector))
 uint64_t kbox_rewrite_fs_enter(void)
 {
     uint64_t guest = read_host_fs_base();
-    struct kbox_trap_thread_state *th = trap_thread_lookup_guest_fs(guest);
+    /* Prefer the current host tid: a true CLONE_VM child shares the guest FS
+     * base with its suspended parent. */
+    struct kbox_trap_thread_state *th = trap_thread_lookup_tid(trap_raw_gettid());
 
     if (!th)
-        th = trap_thread_lookup_tid(trap_raw_gettid());
+        th = trap_thread_lookup_guest_fs(guest);
     if (!th) {
         struct kbox_syscall_trap_runtime *active =
             load_active_trap_runtime();
@@ -3438,12 +3440,6 @@ void kbox_syscall_trap_vfork_child_exec(void)
 #define KBOX_CLONE_VFORK_FLAG 0x00004000UL
 #endif
 
-struct kbox_clone_vm_guest_regs {
-    unsigned char fx[512] __attribute__((aligned(16)));
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx;
-    uint64_t rsp, rip, eflags, fs_base;
-};
 _Static_assert(offsetof(struct kbox_clone_vm_guest_regs, r8) == 512,
                "clone vm regs layout");
 _Static_assert(offsetof(struct kbox_clone_vm_guest_regs, rbx) == 600,
@@ -3464,6 +3460,7 @@ struct kbox_clone_vm_desc {
     struct kbox_trap_thread_state *parent_th;
     struct kbox_trap_thread_state *child_th;
     uint64_t guest_sigmask;
+    int set_sigmask;
     int small_stack;
     void *dispatch_stack_base;
     void *dispatch_stack_top;
@@ -3636,10 +3633,12 @@ static int clone_vm_child_main(void *arg)
     d->child_th = cth;
     current_dispatch_thread = cth;
     kbox_lkl_shared_clone_vm_child_reset();
-    mask = d->guest_sigmask & ~(1ULL << (SIGSYS - 1));
-    (void) kbox_syscall_trap_host_syscall6(
-        __NR_rt_sigprocmask, SIG_SETMASK, (uint64_t) (uintptr_t) &mask, 0, 8,
-        0, 0);
+    if (d->set_sigmask) {
+        mask = d->guest_sigmask & ~(1ULL << (SIGSYS - 1));
+        (void) kbox_syscall_trap_host_syscall6(
+            __NR_rt_sigprocmask, SIG_SETMASK,
+            (uint64_t) (uintptr_t) &mask, 0, 8, 0, 0);
+    }
     kbox_clone_vm_jump_guest(&d->regs);
     return 125;
 }
@@ -3677,7 +3676,8 @@ static void clone_vm_unmap_stack(void *base, size_t len)
         __NR_munmap, (uint64_t) (uintptr_t) base, (uint64_t) len, 0, 0, 0, 0);
 }
 
-static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
+static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack,
+                                   int is_rewrite)
 {
     struct kbox_trap_thread_state *pth = trap_thread_from_override_or_tid();
     struct kbox_syscall_trap_runtime *prt = pth ? pth->runtime : NULL;
@@ -3697,7 +3697,7 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
     int64_t rc;
     uint64_t flags;
 
-    if (!pth || !prt || !uc)
+    if (!pth || !prt || (!is_rewrite && !uc))
         return -ENODEV;
     parent_slot = kbox_state_slot_current();
     if (!parent_slot)
@@ -3716,6 +3716,15 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
     child_rt->pid = 0;
     child_rt->has_pending_request = 0;
     child_rt->has_pending_dispatch = 0;
+    if (is_rewrite) {
+        struct kbox_rewrite_runtime *crw =
+            kbox_rewrite_clone_vm_prepare(child_slot->index);
+        if (!crw) {
+            kbox_state_slot_release(child_slot);
+            return -ENOMEM;
+        }
+        child_slot->active_rewrite_runtime = crw;
+    }
 
     disp_base = clone_vm_map_stack(KBOX_DISPATCH_ALT_STACK_SIZE);
     if (!disp_base) {
@@ -3734,31 +3743,47 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
     desc.dispatch_stack_base = disp_base;
     desc.dispatch_stack_top = disp_top;
 
-    desc.regs.r8 = (uint64_t) uc->uc_mcontext.gregs[REG_R8];
-    desc.regs.r9 = (uint64_t) uc->uc_mcontext.gregs[REG_R9];
-    desc.regs.r10 = (uint64_t) uc->uc_mcontext.gregs[REG_R10];
-    desc.regs.r11 = (uint64_t) uc->uc_mcontext.gregs[REG_R11];
-    desc.regs.r12 = (uint64_t) uc->uc_mcontext.gregs[REG_R12];
-    desc.regs.r13 = (uint64_t) uc->uc_mcontext.gregs[REG_R13];
-    desc.regs.r14 = (uint64_t) uc->uc_mcontext.gregs[REG_R14];
-    desc.regs.r15 = (uint64_t) uc->uc_mcontext.gregs[REG_R15];
-    desc.regs.rdi = (uint64_t) uc->uc_mcontext.gregs[REG_RDI];
-    desc.regs.rsi = (uint64_t) uc->uc_mcontext.gregs[REG_RSI];
-    desc.regs.rbp = (uint64_t) uc->uc_mcontext.gregs[REG_RBP];
-    desc.regs.rbx = (uint64_t) uc->uc_mcontext.gregs[REG_RBX];
-    desc.regs.rdx = (uint64_t) uc->uc_mcontext.gregs[REG_RDX];
-    desc.regs.rax = 0;
-    desc.regs.rcx = (uint64_t) uc->uc_mcontext.gregs[REG_RCX];
-    desc.regs.rsp = child_stack ? child_stack
-                                : (uint64_t) uc->uc_mcontext.gregs[REG_RSP];
-    desc.regs.rip = (uint64_t) uc->uc_mcontext.gregs[REG_RIP];
-    desc.regs.eflags = (uint64_t) uc->uc_mcontext.gregs[REG_EFL];
-    desc.regs.fs_base = pth->guest_fs_base;
-    if (uc->uc_mcontext.fpregs)
-        memcpy(desc.regs.fx, uc->uc_mcontext.fpregs, sizeof(desc.regs.fx));
-    else
-        memset(desc.regs.fx, 0, sizeof(desc.regs.fx));
-    memcpy(&desc.guest_sigmask, &uc->uc_sigmask, sizeof(desc.guest_sigmask));
+    if (is_rewrite) {
+        if (kbox_rewrite_clone_vm_capture_guest(&desc.regs) < 0) {
+            clone_vm_unmap_stack(disp_base, KBOX_DISPATCH_ALT_STACK_SIZE);
+            kbox_state_slot_release(child_slot);
+            return -ENODEV;
+        }
+        desc.regs.rax = 0;
+        desc.regs.fs_base = pth->guest_fs_base;
+        if (child_stack)
+            desc.regs.rsp = child_stack;
+        desc.set_sigmask = 0;
+    } else {
+        desc.regs.r8 = (uint64_t) uc->uc_mcontext.gregs[REG_R8];
+        desc.regs.r9 = (uint64_t) uc->uc_mcontext.gregs[REG_R9];
+        desc.regs.r10 = (uint64_t) uc->uc_mcontext.gregs[REG_R10];
+        desc.regs.r11 = (uint64_t) uc->uc_mcontext.gregs[REG_R11];
+        desc.regs.r12 = (uint64_t) uc->uc_mcontext.gregs[REG_R12];
+        desc.regs.r13 = (uint64_t) uc->uc_mcontext.gregs[REG_R13];
+        desc.regs.r14 = (uint64_t) uc->uc_mcontext.gregs[REG_R14];
+        desc.regs.r15 = (uint64_t) uc->uc_mcontext.gregs[REG_R15];
+        desc.regs.rdi = (uint64_t) uc->uc_mcontext.gregs[REG_RDI];
+        desc.regs.rsi = (uint64_t) uc->uc_mcontext.gregs[REG_RSI];
+        desc.regs.rbp = (uint64_t) uc->uc_mcontext.gregs[REG_RBP];
+        desc.regs.rbx = (uint64_t) uc->uc_mcontext.gregs[REG_RBX];
+        desc.regs.rdx = (uint64_t) uc->uc_mcontext.gregs[REG_RDX];
+        desc.regs.rax = 0;
+        desc.regs.rcx = (uint64_t) uc->uc_mcontext.gregs[REG_RCX];
+        desc.regs.rsp = child_stack
+                            ? child_stack
+                            : (uint64_t) uc->uc_mcontext.gregs[REG_RSP];
+        desc.regs.rip = (uint64_t) uc->uc_mcontext.gregs[REG_RIP];
+        desc.regs.eflags = (uint64_t) uc->uc_mcontext.gregs[REG_EFL];
+        desc.regs.fs_base = pth->guest_fs_base;
+        if (uc->uc_mcontext.fpregs)
+            memcpy(desc.regs.fx, uc->uc_mcontext.fpregs, sizeof(desc.regs.fx));
+        else
+            memset(desc.regs.fx, 0, sizeof(desc.regs.fx));
+        memcpy(&desc.guest_sigmask, &uc->uc_sigmask,
+               sizeof(desc.guest_sigmask));
+        desc.set_sigmask = 1;
+    }
 
     child_slot->active_trap_runtime = child_rt;
     child_slot->trap_stranded_threads = 0;
@@ -3774,6 +3799,8 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
     saved_alt_required =
         __atomic_load_n(&kbox_dispatch_alt_required, __ATOMIC_ACQUIRE);
     kbox_lkl_shared_tls_save(&lkl_snap);
+    if (is_rewrite)
+        kbox_rewrite_vfork_guest_frame_snapshot();
     vfork_save_active_guest_stack();
 
     boot_top = (void *) (((uintptr_t) g_clone_vm_boot_stack +
@@ -3799,6 +3826,8 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
     }
     clone_vm_unmap_stack(disp_base, KBOX_DISPATCH_ALT_STACK_SIZE);
     kbox_state_slot_release(child_slot);
+    if (is_rewrite)
+        kbox_rewrite_vfork_guest_frame_restore();
     vfork_restore_active_guest_stack();
     return rc;
 }
@@ -3816,11 +3845,15 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
     if (clone_mode) {
         struct kbox_trap_thread_state *pth = trap_thread_from_override_or_tid();
         struct kbox_syscall_trap_runtime *prt = pth ? pth->runtime : NULL;
-        int is_trap = prt && prt->last_request_state == KBOX_CACHE_VALID &&
+        int is_rewrite =
+            kbox_state_slot_get()->active_rewrite_runtime != NULL;
+        int is_trap = !is_rewrite && prt &&
+                      prt->last_request_state == KBOX_CACHE_VALID &&
                       prt->last_request.source == KBOX_SYSCALL_SOURCE_TRAP;
 
-        if (is_trap && kbox_lkl_shared_active()) {
-            int64_t vr = clone_vm_trap_vfork(child_stack, small_stack);
+        if ((is_trap || is_rewrite) && kbox_lkl_shared_active()) {
+            int64_t vr = clone_vm_trap_vfork(child_stack, small_stack,
+                                             is_rewrite);
             if (vr != -ENODEV)
                 return vr;
         }

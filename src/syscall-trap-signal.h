@@ -5,6 +5,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct kbox_rewrite_runtime;
+
+struct kbox_clone_vm_guest_regs {
+    unsigned char fx[512] __attribute__((aligned(16)));
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx;
+    uint64_t rsp, rip, eflags, fs_base;
+};
+
 struct kbox_syscall_trap_ip_range {
     uintptr_t start;
     uintptr_t end;
@@ -53,6 +62,8 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
 void kbox_syscall_trap_vfork_child_exec(void);
 void kbox_rewrite_vfork_guest_frame_snapshot(void);
 void kbox_rewrite_vfork_guest_frame_restore(void);
+int kbox_rewrite_clone_vm_capture_guest(struct kbox_clone_vm_guest_regs *out);
+struct kbox_rewrite_runtime *kbox_rewrite_clone_vm_prepare(int slot_index);
 void kbox_syscall_trap_vfork_child_sync(void);
 void kbox_syscall_trap_vfork_child_exit_group(int status)
     __attribute__((noreturn));

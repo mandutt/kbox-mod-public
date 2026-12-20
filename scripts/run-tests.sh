@@ -419,14 +419,16 @@ done
 
 # P2 true CLONE_VM vfork exit path (trap runtime; KBOX_CLONE_VM=require
 # selects the raw host clone path, off keeps the COW+sync-back fallback).
-for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test; do
+for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test clone-vfork-test; do
     if guest_has_test "$_t"; then
-        expect_success "$_t-clonevm-trap" \
-            env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=require \
-            "$KBOX" -S "$ROOTFS" --syscall-mode trap -- "/opt/tests/$_t"
-        expect_success "$_t-cow-trap" \
-            env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=off \
-            "$KBOX" -S "$ROOTFS" --syscall-mode trap -- "/opt/tests/$_t"
+        for _mode in trap rewrite; do
+            expect_success "$_t-clonevm-$_mode" \
+                env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=require \
+                "$KBOX" -S "$ROOTFS" --syscall-mode "$_mode" -- "/opt/tests/$_t"
+            expect_success "$_t-cow-$_mode" \
+                env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=off \
+                "$KBOX" -S "$ROOTFS" --syscall-mode "$_mode" -- "/opt/tests/$_t"
+        done
     else
         printf "  %-40s ${YELLOW}SKIP${NC} (not in rootfs)\n" "$_t"
         SKIP=$((SKIP + 1))
