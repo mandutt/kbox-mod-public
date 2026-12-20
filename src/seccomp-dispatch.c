@@ -11445,7 +11445,9 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                     uint64_t oldmask = 0;
                     int blocked =
                         self_signal_block_for_defer(sig, &oldmask);
-                    long ret = syscall(SYS_kill, real, sig);
+                    long ret = syscall(SYS_tgkill, real,
+                                        (pid_t) kbox_syscall_request_pid(req),
+                                        sig);
                     if (ret < 0) {
                         int err = errno;
 

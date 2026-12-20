@@ -42,11 +42,11 @@
 | crash/SIGKILL 복구 | 없음 | slot/netdev 회수, dead host task retire, helper socket close |
 | 운영 도구 | 기본 kbox | kboxd(데몬/감시), kboxctl, krun fast path |
 
-## 현재 상태 (z109 기준)
+## 현재 상태 (z110 기준)
 
-- 커밋: `000067abcbed` (`test: add guarded altstack overflow test`), README status `0000f9e54a26`
-- 검증: WSL unit 301/301 + WSL bench suite **63 passed, 0 failed, 43 skipped** + WSL full 이미지 suite **139 passed, 1 failed, 0 skipped**(남은 1건은 WSL2 6.18 host kernel `peercred-scm-test` 차이, proot 샌드박스 6.8은 PASS) + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + WSL shared trap/rewrite altstack vfork stack_local=77 + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **140 passed, 0 failed, 0 skipped** + proot 샌드박스 soak NRUN=200/NKILL=100 PASS
-- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102), vPID 테이블 상한 1024→4096 + 용량 unit test (z103), guest `sigaltstack` 가상화(trap/rewrite thread별 guest 상태, host alt stack 보호, 3모드 테스트) (z104), guest 테스트 musl-first 빌드 + vPID shim/interp/scriptwrap 빌드·rootfs 설치 (z105), guest `SA_ONSTACK` signal handler trampoline/restorer 가상화(guest altstack 실행, `SS_ONSTACK`/EPERM 상태·old sigaction 보존, 3모드 테스트) (z106), 동기 self-signal deferral(trap block+`rt_sigreturn`, rewrite `fs_leave` 지연 전달 + shadow sigmask 적용, `kill`/`raise` 테스트) (z107), 다단 중첩 검증(depth-8 동일/교대 signal `SA_NODEFER` 체인) (z108), guarded altstack overflow 검증(8KB altstack+guard page, kill/raise 재귀 → SIGSEGV 139, 3모드) (z109)
+- 커밋: `00000629d54b` (`feat: auto ptrace fork tracking and fork-window hardening`), README status `000057eff0f9`
+- 검증: WSL unit 301/301 + WSL bench suite **63 passed, 0 failed, 43 skipped** + WSL full 이미지 suite 총 141케이스(WSL host kernel 차이 `peercred-scm-test` 및 외부 네트워크 flake `net-wget-external` 제외 PASS, proot 샌드박스 6.8은 141/0/0) + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + RSS 압박 테스트(256M guest에서 480MB file cache write/sync, OOM 없음) + proot 샌드박스 acceptance suite **141 passed, 0 failed, 0 skipped** + proot 샌드박스 soak NRUN=200/NKILL=100 PASS + `--net` wget 30/30
+- 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101), 비-`--net` 회귀 테스트 2개 + unit ASLR self-reexec + guest `ppoll` 빌드 수정 (z102), vPID 테이블 상한 1024→4096 + 용량 unit test (z103), guest `sigaltstack` 가상화(trap/rewrite thread별 guest 상태, host alt stack 보호, 3모드 테스트) (z104), guest 테스트 musl-first 빌드 + vPID shim/interp/scriptwrap 빌드·rootfs 설치 (z105), guest `SA_ONSTACK` signal handler trampoline/restorer 가상화(guest altstack 실행, `SS_ONSTACK`/EPERM 상태·old sigaction 보존, 3모드 테스트) (z106), 동기 self-signal deferral(trap block+`rt_sigreturn`, rewrite `fs_leave` 지연 전달 + shadow sigmask 적용, `kill`/`raise` 테스트) (z107), 다단 중첩 검증(depth-8 동일/교대 signal `SA_NODEFER` 체인) (z108), guarded altstack overflow 검증(8KB altstack+guard page, kill/raise 재귀 → SIGSEGV 139, 3모드) (z109), default auto ptrace fork 추적(`PTRACE_SEIZE` + `TRACEFORK|TRACEVFORK|TRACECLONE`, `KBOX_PTRACE_FORK=off/auto/require`) + pending-parent early child stop FD table clone fallback + deterministic `fork-window-test` (z110), trap self-signal `kill` current guest thread `tgkill` 전달 및 SLIRP helper thread 생성 전 SIGCHLD block (z110)
 - 참고: 잔여 keeper RSS 증가는 초기 LKL 페이지/버퍼 캐시 워밍업 후 plateau로 확인 (누수 아님)
 
 ## 빌드/사용
@@ -67,9 +67,9 @@
 - LKL SMP 미지원(단일 CPU/BKL 모델, dispatch 직렬화)
 - true `CLONE_VM` vfork 미구현(COW fork + writable ELF/동적 mm/VMA/stack sync-back 에뮬레이션)
 - guest `SA_ONSTACK` 신호 핸들러는 z106/z107 trampoline/restorer 가상화로 guest altstack에서 실행됨. 비동기 신호와 dispatch 중 동기 self-signal(trap: block+`rt_sigreturn` defer, rewrite: `fs_leave` deferred 전달 + shadow sigmask) 모두 guest stack/FS에서 guest handler가 실행됨(z108 depth-8 동일/교대 signal 중첩 검증, x86_64 trampoline)
-- 외부 SIGKILL fork-window FD 상속은 `sigkill-inherit-test`로 검증되지만 극단 타이밍까지 완전 보증하지는 않음
+- 외부 SIGKILL fork-window FD 상속은 default auto ptrace + pending-parent early child stop fallback으로 보강됨(z110). 단, 상위 tracer/권한 문제로 `PTRACE_SEIZE`가 불가능해 legacy fork-watch로 fallback된 환경에서는 종전 타이밍 한계가 남음
 - proot 샌드박스/플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
-- WSL full 테스트 이미지는 musl 게스트 테스트 + `libkbox_vpid.so`/`libkbox_vpid_interp`/`libkbox_scriptwrap` 주입 후 139/1이며, 남은 1건(`peercred-scm-test`)은 WSL2 6.18 host kernel 차이로 분류. WSL `check-unit`은 `setarch -R`/self-reexec로 ASan ASLR 충돌을 피함
+- WSL full 테스트 이미지는 musl 게스트 테스트 + `libkbox_vpid.so`/`libkbox_vpid_interp`/`libkbox_scriptwrap` 주입 후 총 141케이스이며, WSL 실행에서는 `peercred-scm-test`(WSL2 6.18 host kernel 차이, proot 샌드박스 6.8 PASS)와 외부 네트워크 의존 `net-wget-external` flake가 남음(proot 샌드박스는 141/0/0). WSL `check-unit`은 `setarch -R`/self-reexec로 ASan ASLR 충돌을 피함
 
 ## 라이선스
 

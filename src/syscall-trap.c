@@ -666,7 +666,8 @@ void kbox_rewrite_fs_leave(uint64_t saved)
          * host alt stack. */
         if (pkind == 1)
             (void) kbox_syscall_trap_host_syscall6(
-                __NR_kill, (uint64_t) ptgid, (uint64_t) psig, 0, 0, 0, 0);
+                __NR_tgkill, (uint64_t) ptgid, (uint64_t) trap_raw_gettid(),
+                (uint64_t) psig, 0, 0, 0);
         else if (pkind == 2)
             (void) kbox_syscall_trap_host_syscall6(
                 __NR_tgkill, (uint64_t) ptgid, (uint64_t) ptid,

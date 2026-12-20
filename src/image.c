@@ -1899,6 +1899,21 @@ fail:
 
 int kbox_run_image(const struct kbox_image_args *args)
 {
+    /* Block SIGCHLD before any kbox helper thread (e.g. SLIRP's event loop
+     * and RX reader, created before kbox_boot_kernel) exists.  The seccomp
+     * supervisor relies on SIGCHLD being blocked in every thread so its
+     * signalfd sees ptrace stop notifications; an unblocked helper thread
+     * can absorb the process-directed SIGCHLD and drop it, stalling ptrace
+     * fork/exit reaping.  kbox_boot_kernel repeats this idempotently for
+     * threads created later (LKL kernel threads). */
+    {
+        sigset_t chld_mask;
+
+        sigemptyset(&chld_mask);
+        sigaddset(&chld_mask, SIGCHLD);
+        (void) sigprocmask(SIG_BLOCK, &chld_mask, NULL);
+    }
+
     if (kbox_lkl_shared_prepare() < 0)
         return -1;
 

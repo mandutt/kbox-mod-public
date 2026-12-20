@@ -425,6 +425,19 @@ static int ptrace_attach_target(struct kbox_supervisor_ctx *ctx, pid_t pid)
     return 0;
 }
 
+static int ptrace_fork_mode_from_env(void)
+{
+    const char *v = getenv("KBOX_PTRACE_FORK");
+
+    if (!v || !*v || strcmp(v, "auto") == 0)
+        return 0;
+    if (strcmp(v, "off") == 0)
+        return 1;
+    if (strcmp(v, "require") == 0)
+        return 2;
+    return 0;
+}
+
 static int supervise_pid_is_traced(const struct kbox_supervisor_ctx *ctx,
                                    pid_t pid)
 {
@@ -591,6 +604,105 @@ static int ptrace_pending_find(const pid_t *arr, unsigned n, pid_t pid)
     return -1;
 }
 
+static int ptrace_proc_stat_fields(pid_t pid, char *state_out, pid_t *ppid_out)
+{
+    char path[64], buf[512];
+    char *rp, *p;
+    int fd;
+    ssize_t n;
+
+    if (pid <= 0)
+        return -1;
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int) pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = '\0';
+    rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ' || rp[2] == '\0')
+        return -1;
+    if (state_out)
+        *state_out = rp[2];
+    p = rp + 3;
+    if (ppid_out)
+        *ppid_out = (pid_t) strtol(p, NULL, 10);
+    return 0;
+}
+
+static int ptrace_pid_dead_or_zombie(pid_t pid)
+{
+    char state = 0;
+
+    if (pid <= 0)
+        return 1;
+    if (ptrace_proc_stat_fields(pid, &state, NULL) < 0)
+        return 1;
+    return state == 'Z' || state == 'X' || state == 'x';
+}
+
+static void ptrace_pending_fork_add(struct kbox_supervisor_ctx *ctx,
+                                    pid_t parent_tid, pid_t parent_tgid)
+{
+    unsigned i;
+
+    if (!ctx || parent_tid <= 0 || parent_tgid <= 0)
+        return;
+    for (i = 0; i < ctx->ptrace_pending_fork_count; i++) {
+        if (ctx->ptrace_pending_forks[i].parent_tgid == parent_tgid) {
+            ctx->ptrace_pending_forks[i].parent_tid = parent_tid;
+            return;
+        }
+    }
+    if (ctx->ptrace_pending_fork_count >= KBOX_PTRACE_PENDING_FORK_MAX)
+        return;
+    i = ctx->ptrace_pending_fork_count++;
+    ctx->ptrace_pending_forks[i].parent_tid = parent_tid;
+    ctx->ptrace_pending_forks[i].parent_tgid = parent_tgid;
+}
+
+static int ptrace_pending_fork_take(struct kbox_supervisor_ctx *ctx,
+                                    pid_t parent_tgid)
+{
+    unsigned i;
+
+    if (!ctx || parent_tgid <= 0)
+        return 0;
+    for (i = 0; i < ctx->ptrace_pending_fork_count; i++) {
+        if (ctx->ptrace_pending_forks[i].parent_tgid != parent_tgid)
+            continue;
+        ctx->ptrace_pending_forks[i] =
+            ctx->ptrace_pending_forks[ctx->ptrace_pending_fork_count - 1];
+        ctx->ptrace_pending_fork_count--;
+        return 1;
+    }
+    return 0;
+}
+
+static void ptrace_pending_fork_forget(struct kbox_supervisor_ctx *ctx,
+                                       pid_t parent_tid, pid_t parent_tgid)
+{
+    unsigned i = 0;
+
+    if (!ctx)
+        return;
+    while (i < ctx->ptrace_pending_fork_count) {
+        if ((parent_tgid > 0 &&
+             ctx->ptrace_pending_forks[i].parent_tgid == parent_tgid) ||
+            (parent_tid > 0 &&
+             ctx->ptrace_pending_forks[i].parent_tid == parent_tid)) {
+            ctx->ptrace_pending_forks[i] =
+                ctx->ptrace_pending_forks[ctx->ptrace_pending_fork_count - 1];
+            ctx->ptrace_pending_fork_count--;
+            continue;
+        }
+        i++;
+    }
+}
+
 static int ptrace_pending_add(pid_t *arr, unsigned *n, pid_t pid)
 {
     if (!arr || !n || pid <= 0)
@@ -616,14 +728,142 @@ static int ptrace_pending_remove(pid_t *arr, unsigned *n, pid_t pid)
     return 1;
 }
 
+static pid_t ptrace_early_child_parent(struct kbox_supervisor_ctx *ctx,
+                                       pid_t child)
+{
+    pid_t ppid = 0;
+    pid_t only_dead = 0;
+    int dead_count = 0;
+    unsigned i;
+
+    if (!ctx || child <= 0)
+        return 0;
+    (void) ptrace_proc_stat_fields(child, NULL, &ppid);
+    for (i = 0; i < ctx->ptrace_pending_fork_count; i++) {
+        pid_t ptgid = ctx->ptrace_pending_forks[i].parent_tgid;
+        pid_t ptid = ctx->ptrace_pending_forks[i].parent_tid;
+
+        if (ppid > 0 && (ppid == ptgid || ppid == ptid))
+            return ptgid;
+        if (ptrace_pid_dead_or_zombie(ptgid)) {
+            dead_count++;
+            only_dead = ptgid;
+        }
+    }
+    if (dead_count == 1)
+        return only_dead;
+    return 0;
+}
+
+static pid_t ptrace_child_parent_lookup(struct kbox_supervisor_ctx *ctx,
+                                        pid_t child)
+{
+    unsigned i;
+
+    if (!ctx || child <= 0)
+        return 0;
+    for (i = 0; i < ctx->ptrace_child_parent_count; i++) {
+        if (ctx->ptrace_child_parents[i].child == child)
+            return ctx->ptrace_child_parents[i].parent_tgid;
+    }
+    return 0;
+}
+
+static void ptrace_child_parent_add(struct kbox_supervisor_ctx *ctx,
+                                    pid_t child, pid_t parent_tgid)
+{
+    unsigned i;
+
+    if (!ctx || child <= 0 || parent_tgid <= 0)
+        return;
+    for (i = 0; i < ctx->ptrace_child_parent_count; i++) {
+        if (ctx->ptrace_child_parents[i].child == child) {
+            ctx->ptrace_child_parents[i].parent_tgid = parent_tgid;
+            return;
+        }
+    }
+    if (ctx->ptrace_child_parent_count >= KBOX_PTRACE_RESOLVED_CHILD_MAX)
+        return;
+    i = ctx->ptrace_child_parent_count++;
+    ctx->ptrace_child_parents[i].child = child;
+    ctx->ptrace_child_parents[i].parent_tgid = parent_tgid;
+}
+
+static void ptrace_child_parent_remove(struct kbox_supervisor_ctx *ctx,
+                                       pid_t child)
+{
+    unsigned i = 0;
+
+    if (!ctx || child <= 0)
+        return;
+    while (i < ctx->ptrace_child_parent_count) {
+        if (ctx->ptrace_child_parents[i].child == child) {
+            ctx->ptrace_child_parents[i] =
+                ctx->ptrace_child_parents[ctx->ptrace_child_parent_count - 1];
+            ctx->ptrace_child_parent_count--;
+            continue;
+        }
+        i++;
+    }
+}
+
 static void ptrace_note_new_child_stop(struct kbox_supervisor_ctx *ctx,
                                        pid_t pid)
 {
+    pid_t parent_tgid;
+
+    if (ctx->test_fork_kill_nth > 0) {
+        pid_t hp = ptrace_child_parent_lookup(ctx, pid);
+
+        if (hp <= 0)
+            hp = ptrace_early_child_parent(ctx, pid);
+        ctx->test_fork_seen++;
+        if (ctx->test_fork_seen == ctx->test_fork_kill_nth && hp > 0) {
+            /* Test-only deterministic external SIGKILL: the fork child is
+             * already created and stopped, so killing the parent now does
+             * not race with fork-not-yet-executed. */
+            (void) kill(hp, SIGKILL);
+            if (ptrace_debug_enabled())
+                fprintf(stderr,
+                        "kbox: test hook killing fork parent %d at child "
+                        "stop %d\n",
+                        (int) hp, (int) pid);
+        }
+    }
     if (ptrace_pending_remove(ctx->ptrace_pending_children,
                               &ctx->ptrace_pending_child_count, pid)) {
         if (ptrace_debug_enabled())
             fprintf(stderr, "kbox: ptrace child stop pid=%d -> resume\n",
                     (int) pid);
+        ptrace_resume(pid, 0);
+        return;
+    }
+    /* A SIGKILL can kill a fork parent while it is in the fork syscall,
+     * before the supervisor processes PTRACE_EVENT_FORK; the static event
+     * is then reported as a plain exit and lost.  The traced child still
+     * stops initially and its fork parent is recorded in the pending fork
+     * table (from the fork notification CONTINUE).  Resolve that table now
+     * so the child inherits FDs even if the parent is already dead. */
+    parent_tgid = ptrace_early_child_parent(ctx, pid);
+    if (parent_tgid > 0) {
+        pid_t ctgid = kbox_proc_fd_host_tgid(pid);
+        int created = 0;
+
+        if (ctgid <= 0)
+            ctgid = pid;
+        ptrace_tid_add(ctx, pid, ctgid);
+        if (ctgid == pid)
+            created = kbox_proc_fd_clone_from(&ctx->proc_fd, parent_tgid, pid,
+                                              ctx->sysnrs);
+        ptrace_pending_fork_take(ctx, parent_tgid);
+        ptrace_child_parent_add(ctx, pid, parent_tgid);
+        (void) ptrace_pending_add(ctx->ptrace_resolved_children,
+                                  &ctx->ptrace_resolved_child_count, pid);
+        if (ptrace_debug_enabled())
+            fprintf(stderr,
+                    "kbox: ptrace early child stop pid=%d parent_tgid=%d "
+                    "created=%d -> resume\n",
+                    (int) pid, (int) parent_tgid, created);
         ptrace_resume(pid, 0);
         return;
     }
@@ -654,17 +894,28 @@ static void ptrace_note_fork_child(struct kbox_supervisor_ctx *ctx,
                               &ctx->ptrace_pending_child_count, newpid);
 }
 
-static void ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
-                                     pid_t parent,
-                                     pid_t newpid,
-                                     unsigned int event)
+static int ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
+                                    pid_t parent,
+                                    pid_t newpid,
+                                    unsigned int event)
 {
     pid_t ctgid;
     pid_t ptgid;
     int created;
 
     if (!ctx || newpid <= 0)
-        return;
+        return 0;
+    if (ptrace_pending_remove(ctx->ptrace_resolved_children,
+                              &ctx->ptrace_resolved_child_count, newpid)) {
+        if (ptrace_debug_enabled())
+            fprintf(stderr,
+                    "kbox: ptrace fork event parent=%d child=%d already "
+                    "resolved\n",
+                    (int) parent, (int) newpid);
+        (void) ptrace_pending_fork_take(ctx,
+                                        ptrace_tid_tgid(ctx, parent));
+        return 1;
+    }
     ptgid = ptrace_tid_tgid(ctx, parent);
     if (ptgid <= 0) {
         ptgid = kbox_proc_fd_host_tgid(parent);
@@ -675,18 +926,22 @@ static void ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
     if (ctgid <= 0)
         ctgid = event == PTRACE_EVENT_CLONE ? ptgid : newpid;
     ptrace_tid_add(ctx, newpid, ctgid);
+    ptrace_child_parent_add(ctx, newpid, ptgid);
     if (ctgid != newpid) {
         if (ptrace_debug_enabled())
             fprintf(stderr, "kbox: ptrace clone thread tid=%d tgid=%d\n",
                     (int) newpid, (int) ctgid);
-        return;
+        (void) ptrace_pending_fork_take(ctx, ptgid);
+        return 0;
     }
     created = kbox_proc_fd_clone_from(&ctx->proc_fd, ptgid, newpid,
                                       ctx->sysnrs);
+    (void) ptrace_pending_fork_take(ctx, ptgid);
     if (ptrace_debug_enabled())
         fprintf(stderr,
                 "kbox: ptrace fork event parent=%d(parent_tgid=%d) child=%d created=%d\n",
                 (int) parent, (int) ptgid, (int) newpid, created);
+    return 0;
 }
 
 static int supervise_reap_children_ptrace(struct kbox_supervisor_ctx *ctx,
@@ -716,6 +971,10 @@ static int supervise_reap_children_ptrace(struct kbox_supervisor_ctx *ctx,
                                          &ctx->ptrace_pending_child_count, w);
             (void) ptrace_pending_remove(ctx->ptrace_pending_stops,
                                          &ctx->ptrace_pending_stop_count, w);
+            (void) ptrace_pending_remove(
+                ctx->ptrace_resolved_children,
+                &ctx->ptrace_resolved_child_count, w);
+            ptrace_child_parent_remove(ctx, w);
             ptrace_tid_remove(ctx, w);
             if (w == ctx->child_pid) {
                 *exit_code = WEXITSTATUS(status);
@@ -728,6 +987,10 @@ static int supervise_reap_children_ptrace(struct kbox_supervisor_ctx *ctx,
                                          &ctx->ptrace_pending_child_count, w);
             (void) ptrace_pending_remove(ctx->ptrace_pending_stops,
                                          &ctx->ptrace_pending_stop_count, w);
+            (void) ptrace_pending_remove(
+                ctx->ptrace_resolved_children,
+                &ctx->ptrace_resolved_child_count, w);
+            ptrace_child_parent_remove(ctx, w);
             ptrace_tid_remove(ctx, w);
             if (w == ctx->child_pid) {
                 *exit_code = 128 + WTERMSIG(status);
@@ -743,9 +1006,11 @@ static int supervise_reap_children_ptrace(struct kbox_supervisor_ctx *ctx,
             event == PTRACE_EVENT_CLONE) {
             unsigned long msg = 0;
             if (ptrace(PTRACE_GETEVENTMSG, w, 0, &msg) == 0 && msg > 0) {
-                ptrace_handle_fork_event(ctx, w, (pid_t) msg, event);
+                int early = ptrace_handle_fork_event(ctx, w, (pid_t) msg,
+                                                     event);
                 ptrace_resume(w, 0);
-                ptrace_note_fork_child(ctx, (pid_t) msg);
+                if (!early)
+                    ptrace_note_fork_child(ctx, (pid_t) msg);
             } else {
                 ptrace_resume(w, 0);
             }
@@ -1336,6 +1601,19 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
          */
         struct kbox_proc_fd_fork_watch fork_watch;
         int fork_watch_used = 0;
+        int fork_like_continue =
+            (d.kind == KBOX_DISPATCH_CONTINUE && d.creates_process &&
+             req.source == KBOX_SYSCALL_SOURCE_SECCOMP);
+        pid_t traced_fork_tgid = 0;
+        int traced_fork_recorded = 0;
+        if (fork_like_continue && ctx->ptrace_active &&
+            supervise_pid_is_traced(ctx, req.pid)) {
+            traced_fork_tgid = kbox_proc_fd_host_tgid(req.pid);
+            if (traced_fork_tgid <= 0)
+                traced_fork_tgid = req.pid;
+            ptrace_pending_fork_add(ctx, req.pid, traced_fork_tgid);
+            traced_fork_recorded = 1;
+        }
         int fork_candidate = (d.kind == KBOX_DISPATCH_CONTINUE &&
                               d.creates_process && ctx->proc_fd.initialized &&
                               ctx->sysnrs &&
@@ -1417,6 +1695,9 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
 #endif
                 if (fork_watch_used)
                     kbox_proc_fd_fork_watch_destroy(&fork_watch);
+                if (traced_fork_recorded)
+                    ptrace_pending_fork_forget(ctx, req.pid,
+                                               traced_fork_tgid);
                 ret = supervise_reap_children(ctx, &exit_code);
                 if (ret < 0) {
                     fprintf(stderr, "waitpid: %s\n", strerror(errno));
@@ -1428,6 +1709,8 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             }
             if (fork_watch_used)
                 kbox_proc_fd_fork_watch_destroy(&fork_watch);
+            if (traced_fork_recorded)
+                ptrace_pending_fork_forget(ctx, req.pid, traced_fork_tgid);
             fprintf(stderr, "kbox_notify_send: %s\n", strerror(e));
             goto out;
         }
@@ -1478,6 +1761,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
                         struct kbox_web_ctx *web)
 {
     int sp[2]; /* socketpair */
+    int go_pipe[2] = {-1, -1};
     pid_t pid;
     int listener_fd;
     int exit_code;
@@ -1504,6 +1788,12 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
     /* 1. Create socketpair for passing the listener FD. */
     if (socketpair_create(sp) < 0)
         return -1;
+    if (pipe2(go_pipe, O_CLOEXEC) != 0) {
+        fprintf(stderr, "pipe2: %s\n", strerror(errno));
+        close(sp[0]);
+        close(sp[1]);
+        return -1;
+    }
 
     /* Save the caller's mask so both parent and child can
      * restore it later.
@@ -1523,6 +1813,8 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
         fprintf(stderr, "fork: %s\n", strerror(errno));
         close(sp[0]);
         close(sp[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
         if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
             fprintf(stderr, "sigprocmask(SIG_SETMASK): %s\n", strerror(errno));
         return -1;
@@ -1531,6 +1823,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
     if (pid == 0) {
         /* Child process. */
         close(sp[0]);
+        close(go_pipe[1]);
 
         /* Raise RLIMIT_NOFILE so the host kernel allows FD numbers
          * above the default limit (typically 1024).  The guest shell
@@ -1587,6 +1880,22 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
         close(sp[1]);
         close(listener_fd);
 
+        /* 3d2. Wait for the supervisor's go byte.  The parent uses this
+         * window to attach automatic ptrace fork tracking to this root
+         * process before it can fork any child.  A low FD read is allowed
+         * through the seccomp fast path; EOF means the supervisor aborted. */
+        {
+            char go;
+            ssize_t n;
+
+            do {
+                n = read(go_pipe[0], &go, 1);
+            } while (n < 0 && errno == EINTR);
+            close(go_pipe[0]);
+            if (n != 1)
+                _exit(127);
+        }
+
         /* 3e. Restore the inherited signal mask before exec, but drop
          * KBOX's internal SIGCHLD block (installed by kbox_boot_kernel for
          * LKL kernel threads). Otherwise guest shells such as busybox ash
@@ -1638,6 +1947,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
 
     /* Parent process. */
     close(sp[1]);
+    close(go_pipe[0]);
     supervisor_term_signal = 0;
     {
         struct sigaction term_sa;
@@ -1663,6 +1973,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
             waitpid(pid, &status, 0);
         }
         fprintf(stderr, "failed to receive seccomp listener fd\n");
+        close(go_pipe[1]);
         if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
             fprintf(stderr, "sigprocmask(SIG_SETMASK): %s\n", strerror(errno));
         return -1;
@@ -1722,6 +2033,12 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
     ctx.exec_mode = KBOX_EXEC_MODE_UNSELECTED;
     kbox_exec_mode_transition(&ctx, KBOX_EXEC_MODE_SECCOMP_SUPERVISOR);
     ctx.web = web;
+    ctx.ptrace_fork_mode = ptrace_fork_mode_from_env();
+    {
+        const char *kn = getenv("KBOX_TEST_FORK_KILL_NTH");
+        if (kn && *kn)
+            ctx.test_fork_kill_nth = atoi(kn);
+    }
     kbox_vproc_build_identity(command, args, nargs, ctx.guest_comm,
                               sizeof(ctx.guest_comm), ctx.guest_cmdline,
                               sizeof(ctx.guest_cmdline),
@@ -1730,6 +2047,46 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
         snprintf(ctx.guest_exe, sizeof(ctx.guest_exe), "%s", command);
     else
         ctx.guest_exe[0] = '\0';
+
+    /* 4b2. Default automatic ptrace fork-event tracking for the root guest
+     * subtree.  The root child is still blocked in the startup handshake, so
+     * seizing it here is race-free: every fork/vfork/clone event from the
+     * root and its descendants will be observed while the parent is stopped,
+     * before it can resume and be killed by an external actor. */
+    if (ctx.ptrace_fork_mode != 1) {
+        if (ptrace_attach_target(&ctx, pid) < 0) {
+            if (ctx.ptrace_fork_mode == 2) {
+                fprintf(stderr,
+                        "kbox: KBOX_PTRACE_FORK=require but PTRACE_SEIZE(%d) "
+                        "failed: %s\n",
+                        (int) pid, strerror(errno));
+                close(go_pipe[1]);
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                kbox_proc_fd_destroy_all(&ctx.proc_fd, ctx.sysnrs);
+                close(listener_fd);
+                if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
+                    fprintf(stderr, "sigprocmask(SIG_SETMASK): %s\n",
+                            strerror(errno));
+                return -1;
+            }
+            if (ctx.verbose || ptrace_debug_enabled())
+                fprintf(stderr,
+                        "kbox: auto ptrace fork tracking unavailable for "
+                        "pid %d: %s (legacy fork-watch fallback)\n",
+                        (int) pid, strerror(errno));
+        }
+    }
+    {
+        char go = 'G';
+
+        if (write(go_pipe[1], &go, 1) != 1) {
+            if (ctx.verbose)
+                fprintf(stderr, "kbox: root startup go write failed: %s\n",
+                        strerror(errno));
+        }
+        close(go_pipe[1]);
+    }
 
     /* 4c. Enter supervisor loop. */
     exit_code = supervise_loop(&ctx);

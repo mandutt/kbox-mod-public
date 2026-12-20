@@ -380,8 +380,14 @@ expect_success "umask-test" \
 echo ""
 echo "--- Guest test programs ---"
 
-for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test signal-altstack-test signal-altstack-overflow-test; do
+for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-test errno-test exec-cloexec-test exec-replace-test exec-script-test exec-shared-test vfork-test posix-spawn-test clone-vfork-test posix-spawn-actions-test socket-dup2-low-test shebang-test shebang-multi-test shebang-args-test shebang-path-test symlink-legacy-test poll-virtual-test gap-syscalls-test poll-mixed-test fastallow-test peercred-test peercred-scm-test scm-data-test scm-vfd-test scm-mixed-test scm-dup2-low-test scm-raw-test scm-lkl-test forkexit-inherit-test sigkill-inherit-test fdpath-test fdpath-journal-test fdpath-modes-test ptrace-fork-test ptrace-orphan-test ptrace-threadfork-test fork-window-test sysdev-test pty-test procmagic-test opath-test ptyhost-test ptycollision-test proccwd-test procexe-test procpidfd-test statfs-test scriptexe-test pio-test pio-flags-test procdeleted-test altstack-test signal-altstack-test signal-altstack-overflow-test; do
     if guest_has_test "$test_prog"; then
+        if [ "$test_prog" = "fork-window-test" ]; then
+            expect_output "$test_prog" "PASS: fork_window" \
+                env KBOX_PTRACE_FORK=require KBOX_TEST_FORK_KILL_NTH=2 \
+                "$KBOX" -S "$ROOTFS" -- "/opt/tests/${test_prog}"
+            continue
+        fi
         if [ "$test_prog" = "signal-altstack-overflow-test" ]; then
             for _a in kill raise; do
                 expect_signal_output "${test_prog}-${_a}" 139 \

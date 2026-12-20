@@ -237,6 +237,9 @@ struct kbox_supervisor_ctx {
     pid_t child_pid;
     pid_t ptrace_fork_request_pid;
     int ptrace_active;
+    int ptrace_fork_mode; /* 0=auto, 1=off, 2=require */
+    int test_fork_kill_nth;
+    int test_fork_seen;
 #define KBOX_PTRACE_PENDING_MAX 256
     pid_t ptrace_pending_stops[KBOX_PTRACE_PENDING_MAX];
     unsigned ptrace_pending_stop_count;
@@ -246,6 +249,20 @@ struct kbox_supervisor_ctx {
     pid_t ptrace_tids[KBOX_PTRACE_TID_MAX];
     pid_t ptrace_tgids[KBOX_PTRACE_TID_MAX];
     unsigned ptrace_tid_count;
+#define KBOX_PTRACE_PENDING_FORK_MAX 256
+    struct {
+        pid_t parent_tid;
+        pid_t parent_tgid;
+    } ptrace_pending_forks[KBOX_PTRACE_PENDING_FORK_MAX];
+    unsigned ptrace_pending_fork_count;
+#define KBOX_PTRACE_RESOLVED_CHILD_MAX 256
+    pid_t ptrace_resolved_children[KBOX_PTRACE_RESOLVED_CHILD_MAX];
+    unsigned ptrace_resolved_child_count;
+    struct {
+        pid_t child;
+        pid_t parent_tgid;
+    } ptrace_child_parents[KBOX_PTRACE_RESOLVED_CHILD_MAX];
+    unsigned ptrace_child_parent_count;
     uint64_t ptrace_keepalive_until_ms;
     /* Set by the trap runtime rebind when a guest forks: the pid of the
      * forked child.  Only that process is LKL-less. */
