@@ -44,7 +44,7 @@
 
 ## 현재 상태 (z101 기준)
 
-- 커밋: `000072706815` (`fix: guard net socket hooks when --net is not initialized`), README status `0000180deb43`
+- 커밋: `000072706815` (`fix: guard net socket hooks when --net is not initialized`), README status `00002c2b0907`
 - 검증: WSL unit 10/10 (300/300) + WSL suite **61 passed, 0 failed, 42 skipped** + WSL 격리 net-dns-test 1500회 PASS + WSL seq 1000회 PASS + proot 샌드박스 soak NRUN=200/NKILL=100 PASS + proot 샌드박스 acceptance suite **126 passed, 0 failed, 0 skipped**
 - 완료: shared-LKL stack slot 회수·keeper TLS reset (z97), killed isolated guest LKL host task/netns leak 수정 + liblkl export guard (z98), keeper-private netns ioctl guest 차단(EPERM) + LKL capability 가드 + 3-mode 회귀 테스트 (z99), 격리 요청당 동일 `/etc/resolv.conf` 재작성 회피(read-compare skip) (z100), `--net` 미초기화 시 teardown NULL deref 수정 + check-unit ASLR 비활성화 (z101)
 - 참고: 잔여 keeper RSS 증가는 초기 LKL 페이지/버퍼 캐시 워밍업 후 plateau로 확인 (누수 아님)
@@ -68,7 +68,7 @@
 - true `CLONE_VM` vfork 미구현(COW fork + ELF writable 영역 동기화)
 - 외부 SIGKILL fork-window FD 상속 등 일부 엣지 케이스
 - proot 기반 제약 환경의 플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
-- WSL suite 일부 `exit=139`는 WSL 환경 flake이며 proot 샌드박스 suite 126/0/0을 기준으로 검증
+- WSL `check-unit`은 ASan shadow와 고정 주소 로더 테스트의 충돌을 피하도록 `setarch -R`로 실행하며, WSL suite 기존 `exit=139` 3건은 z101에서 수정됨 (proot 샌드박스 suite 126/0/0 기준 검증)
 
 ## 라이선스
 
