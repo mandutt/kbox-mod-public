@@ -336,6 +336,35 @@ int kbox_lkl_shared_keeper_active(void)
     return g_lkl_keeper_active;
 }
 
+void kbox_lkl_shared_tls_save(struct kbox_lkl_shared_tls_snapshot *out)
+{
+    if (!out)
+        return;
+    out->pid = g_lkl_stack_tls.pid;
+    out->slot = g_lkl_stack_tls.slot;
+    out->top = g_lkl_stack_tls.top;
+}
+
+void kbox_lkl_shared_tls_restore(const struct kbox_lkl_shared_tls_snapshot *in)
+{
+    if (!in)
+        return;
+    g_lkl_stack_tls.pid = in->pid;
+    g_lkl_stack_tls.slot = in->slot;
+    g_lkl_stack_tls.top = in->top;
+}
+
+void kbox_lkl_shared_clone_vm_child_reset(void)
+{
+    if (!g_lkl_shared_ready)
+        return;
+    g_lkl_stack_tls.pid = 0;
+    g_lkl_stack_tls.slot = 0;
+    g_lkl_stack_tls.top = NULL;
+    if (lkl_m1_child_reset)
+        lkl_m1_child_reset();
+}
+
 void kbox_lkl_shared_child_reset(void)
 {
     if (!g_lkl_shared_ready)

@@ -50,6 +50,18 @@ int kbox_lkl_shared_active(void);
 void kbox_lkl_shared_keeper_mark(void);
 int kbox_lkl_shared_keeper_active(void);
 void kbox_lkl_shared_child_reset(void);
+
+/* True CLONE_VM child bootstrap: save/restore the parent's shared-LKL
+ * per-thread stack binding around a host clone(CLONE_VM|CLONE_VFORK) where
+ * the child temporarily shares the host TLS while the parent is suspended. */
+struct kbox_lkl_shared_tls_snapshot {
+    pid_t pid;
+    int slot;
+    void *top;
+};
+void kbox_lkl_shared_tls_save(struct kbox_lkl_shared_tls_snapshot *out);
+void kbox_lkl_shared_tls_restore(const struct kbox_lkl_shared_tls_snapshot *in);
+void kbox_lkl_shared_clone_vm_child_reset(void);
 void kbox_lkl_shared_retire_host_task(void);
 void *kbox_lkl_shared_current_host_task(void);
 int kbox_lkl_shared_retire_task_ptr(void *task);

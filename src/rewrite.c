@@ -3998,7 +3998,7 @@ static int64_t rewrite_dispatch_result(struct kbox_rewrite_runtime *runtime,
         }
         if (h && nr == (uint64_t) h->vfork) {
             if (kbox_lkl_shared_active())
-                return kbox_syscall_trap_host_vfork_suspended_now();
+                return kbox_syscall_trap_host_vfork_suspended_now(0, 0);
             return kbox_syscall_trap_host_vfork_now();
         }
 #endif

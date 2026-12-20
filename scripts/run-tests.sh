@@ -417,6 +417,22 @@ for test_prog in dup-test clock-test signal-test signal-safety-test path-escape-
     fi
 done
 
+# P2 true CLONE_VM vfork exit path (trap runtime; KBOX_CLONE_VM=require
+# selects the raw host clone path, off keeps the COW+sync-back fallback).
+for _t in vfork-true-vm-test vfork-mm-test vfork-shared-mem-test vfork-stack-local-test; do
+    if guest_has_test "$_t"; then
+        expect_success "$_t-clonevm-trap" \
+            env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=require \
+            "$KBOX" -S "$ROOTFS" --syscall-mode trap -- "/opt/tests/$_t"
+        expect_success "$_t-cow-trap" \
+            env KBOX_SHARED_LKL=1 KBOX_CLONE_VM=off \
+            "$KBOX" -S "$ROOTFS" --syscall-mode trap -- "/opt/tests/$_t"
+    else
+        printf "  %-40s ${YELLOW}SKIP${NC} (not in rootfs)\n" "$_t"
+        SKIP=$((SKIP + 1))
+    fi
+done
+
 for _t in fdpath-modes-test sysdev-test pty-test procmagic-test opath-test ptyhost-test statfs-test pio-test pio-flags-test altstack-test signal-altstack-test signal-altstack-overflow-test; do
     if guest_has_test "$_t"; then
         for _mode in trap rewrite; do

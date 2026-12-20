@@ -6,6 +6,7 @@
  * (>=1024) are sparse hash nodes so each process table stays small.
  */
 #include "fd-table.h"
+#include "state-slot.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1746,6 +1747,13 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
         return NULL;
     struct kbox_fd_table *root = r->slots[0].table;
     pid_t root_real = r->slots[0].tgid;
+    if (kbox_state_slot_current()->clone_vm_child) {
+        /* P2 true CLONE_VM child: share the parent's fd table instead of
+         * allocating a host-heap copy (the guest musl heap and host glibc
+         * malloc both grow the process brk in trap mode). */
+        root->current_owner = root_real;
+        return root;
+    }
     for (int i = 0; i < 8; i++) {
         if (r->cache_table[i] && r->cache_pid[i] == pid) {
             r->cache_table[i]->current_owner = r->cache_table[i]->tgid;

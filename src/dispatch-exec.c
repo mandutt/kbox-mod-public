@@ -25,6 +25,7 @@
 #include "procmem.h"
 #include "rewrite.h"
 #include "shadow-fd.h"
+#include "state-slot.h"
 #include "syscall-nr.h"
 #include "syscall-trap-signal.h"
 #include "syscall-trap.h"
@@ -620,7 +621,9 @@ struct kbox_dispatch forward_clone3(const struct kbox_syscall_request *req,
             else
                 child_stack = top;
         }
-        vf = kbox_syscall_trap_host_vfork_suspended_now();
+        vf = kbox_syscall_trap_host_vfork_suspended_now(
+            child_stack, child_stack && child_stack_size &&
+                            child_stack_size < 256UL * 1024UL);
         if (vf < 0)
             return kbox_dispatch_errno((int) -vf);
         {
@@ -1823,6 +1826,8 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                                     int is_execveat)
 {
     pid_t pid = kbox_syscall_request_pid(req);
+    if (kbox_state_slot_get()->clone_vm_child)
+        return kbox_dispatch_errno(ENOTSUP);
     kbox_exec_tmp_cleanup_pid(ctx, pid);
     /* A shared-LKL vfork child is about to replace the guest image.  Sync its
      * writable ELF data/bss pages into the suspended parent first (before any

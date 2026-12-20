@@ -47,6 +47,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,10 +73,10 @@ static void *trap_alt_stacks_mem;
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th);
 static struct kbox_trap_thread_state *current_dispatch_thread;
 #define active_trap_runtime_global (kbox_state_slot_get()->active_trap_runtime)
-#define trap_stranded_threads (kbox_state_slot_get()->trap_stranded_threads)
-#define trap_dispatch_gate_owner (kbox_state_slot_get()->trap_dispatch_gate_owner)
-#define trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
-#define trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
+#define kt_trap_stranded_threads (kbox_state_slot_get()->trap_stranded_threads)
+#define kt_trap_dispatch_gate_owner (kbox_state_slot_get()->trap_dispatch_gate_owner)
+#define kt_trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
+#define kt_trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
 #define g_fallback_guest_altstack (kbox_state_slot_get()->fallback_guest_altstack)
 #define g_fallback_guest_altstack_valid (kbox_state_slot_get()->fallback_guest_altstack_valid)
 #define g_fallback_guest_altstack_on_stack (kbox_state_slot_get()->fallback_guest_altstack_on_stack)
@@ -134,7 +135,7 @@ void kbox_syscall_trap_thread_arm_trampoline(void *tramp, uint64_t target)
 __attribute__((no_stack_protector))
 void kbox_syscall_trap_note_thread_created(void)
 {
-    __atomic_store_n(&trap_stranded_threads, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_stranded_threads, 1, __ATOMIC_RELEASE);
 }
 
 static pid_t trap_raw_gettid(void);
@@ -165,7 +166,7 @@ static long trap_raw_futex(volatile int *uaddr, int op, int val)
 
 int kbox_syscall_trap_threads_active(void)
 {
-    return __atomic_load_n(&trap_stranded_threads, __ATOMIC_ACQUIRE) != 0;
+    return __atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* Called in a forked child (shared-LKL fork/vfork) after the host fork
@@ -196,10 +197,10 @@ void kbox_syscall_trap_child_reset(void)
     if (!cur && rt)
         cur = rt->thread_state;
 
-    __atomic_store_n(&trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&trap_stranded_threads, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_stranded_threads, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
 
     if (!cur || !rt) {
         for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
@@ -248,31 +249,31 @@ void kbox_syscall_trap_child_reset(void)
 __attribute__((no_stack_protector))
 void kbox_trap_dispatch_gate_enter(void)
 {
-    if (!__atomic_load_n(&trap_stranded_threads, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE))
         return;
     pid_t tid = trap_raw_gettid();
     int spin = 0;
 
     for (;;) {
         int zero = 0;
-        if (__atomic_compare_exchange_n(&trap_dispatch_gate_owner, &zero, tid,
+        if (__atomic_compare_exchange_n(&kt_trap_dispatch_gate_owner, &zero, tid,
                                         0, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED)) {
-            __atomic_store_n(&trap_dispatch_gate_depth, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&kt_trap_dispatch_gate_depth, 1, __ATOMIC_RELEASE);
             return;
         }
-        if (__atomic_load_n(&trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) ==
+        if (__atomic_load_n(&kt_trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) ==
             tid) {
-            __atomic_fetch_add(&trap_dispatch_gate_depth, 1,
+            __atomic_fetch_add(&kt_trap_dispatch_gate_depth, 1,
                                __ATOMIC_ACQ_REL);
             return;
         }
         spin++;
         if (spin > 2048) {
-            int cur = __atomic_load_n(&trap_dispatch_gate_owner,
+            int cur = __atomic_load_n(&kt_trap_dispatch_gate_owner,
                                       __ATOMIC_ACQUIRE);
             if (cur != 0) {
-                (void) trap_raw_futex(&trap_dispatch_gate_owner,
+                (void) trap_raw_futex(&kt_trap_dispatch_gate_owner,
                                       KBOX_FUTEX_WAIT_PRIVATE, cur);
             }
             spin = 0;
@@ -287,18 +288,18 @@ void kbox_trap_dispatch_gate_enter(void)
 __attribute__((no_stack_protector))
 void kbox_trap_dispatch_gate_leave(void)
 {
-    if (!__atomic_load_n(&trap_stranded_threads, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE))
         return;
     pid_t tid = trap_raw_gettid();
 
-    if (__atomic_load_n(&trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) != tid)
+    if (__atomic_load_n(&kt_trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) != tid)
         return;
-    if (__atomic_fetch_sub(&trap_dispatch_gate_depth, 1,
+    if (__atomic_fetch_sub(&kt_trap_dispatch_gate_depth, 1,
                            __ATOMIC_ACQ_REL) > 1)
         return;
-    __atomic_store_n(&trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
-    (void) trap_raw_futex(&trap_dispatch_gate_owner, KBOX_FUTEX_WAKE_PRIVATE,
+    __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
+    (void) trap_raw_futex(&kt_trap_dispatch_gate_owner, KBOX_FUTEX_WAKE_PRIVATE,
                           0x7fffffff);
 }
 
@@ -3417,12 +3418,420 @@ void kbox_syscall_trap_vfork_child_exec(void)
                                            0, 0);
 }
 
+
+#if defined(__x86_64__) && !defined(KBOX_UNIT_TEST)
+/* -------------------------------------------------------------------------
+ * P2 true CLONE_VM vfork exit path (trap runtime)
+ *
+ * Raw host clone(CLONE_VM|CLONE_VFORK|SIGCHLD) shares the kbox address space
+ * with the child. The child starts on a dedicated bootstrap stack, installs
+ * its own per-process slot/thread state, then jumps directly to the guest
+ * return context with the guest FS base and registers restored. The parent
+ * stays suspended in the kernel until the child exits (CLONE_VFORK), so the
+ * child may safely borrow the host TLS while it bootstraps; parent-side TLS
+ * and slot bindings are saved/restored around the clone call.
+ * ------------------------------------------------------------------------- */
+#ifndef KBOX_CLONE_VM_FLAG
+#define KBOX_CLONE_VM_FLAG 0x00000100UL
+#endif
+#ifndef KBOX_CLONE_VFORK_FLAG
+#define KBOX_CLONE_VFORK_FLAG 0x00004000UL
+#endif
+
+struct kbox_clone_vm_guest_regs {
+    unsigned char fx[512] __attribute__((aligned(16)));
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx;
+    uint64_t rsp, rip, eflags, fs_base;
+};
+_Static_assert(offsetof(struct kbox_clone_vm_guest_regs, r8) == 512,
+               "clone vm regs layout");
+_Static_assert(offsetof(struct kbox_clone_vm_guest_regs, rbx) == 600,
+               "clone vm regs layout");
+_Static_assert(offsetof(struct kbox_clone_vm_guest_regs, rsp) == 632,
+               "clone vm regs layout");
+_Static_assert(offsetof(struct kbox_clone_vm_guest_regs, rip) == 640,
+               "clone vm regs layout");
+_Static_assert(offsetof(struct kbox_clone_vm_guest_regs, fs_base) == 656,
+               "clone vm regs layout");
+
+struct kbox_clone_vm_desc {
+    struct kbox_clone_vm_guest_regs regs;
+    struct kbox_state_slot *parent_slot;
+    struct kbox_state_slot *child_slot;
+    struct kbox_syscall_trap_runtime *parent_rt;
+    struct kbox_syscall_trap_runtime *child_rt;
+    struct kbox_trap_thread_state *parent_th;
+    struct kbox_trap_thread_state *child_th;
+    uint64_t guest_sigmask;
+    int small_stack;
+    void *dispatch_stack_base;
+    void *dispatch_stack_top;
+};
+
+#define KBOX_CLONE_VM_BOOT_STACK_SIZE (512UL * 1024UL)
+static unsigned char g_clone_vm_boot_stack[KBOX_CLONE_VM_BOOT_STACK_SIZE]
+    __attribute__((aligned(16)));
+static struct kbox_syscall_trap_runtime
+    g_clone_vm_runtimes[KBOX_STATE_SLOT_MAX];
+
+extern int64_t kbox_clone_vm_bootstrap(int (*fn)(void *), void *arg,
+                                       void *stack_top, uint64_t flags);
+extern void kbox_clone_vm_jump_guest(struct kbox_clone_vm_guest_regs *regs);
+
+__asm__(
+    ".text\n"
+    ".globl kbox_clone_vm_bootstrap\n"
+    ".type kbox_clone_vm_bootstrap,@function\n"
+    "kbox_clone_vm_bootstrap:\n"
+    "  push %rbp\n"
+    "  mov %rsp, %rbp\n"
+    "  push %rbx\n"
+    "  push %r12\n"
+    "  push %r13\n"
+    "  push %r14\n"
+    "  mov %rdi, %r12\n"
+    "  mov %rsi, %r13\n"
+    "  mov %rdx, %r14\n"
+    "  mov %rcx, %rdi\n"
+    "  mov %r14, %rsi\n"
+    "  xor %edx, %edx\n"
+    "  xor %r10d, %r10d\n"
+    "  xor %r8d, %r8d\n"
+    "  mov $56, %eax\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jnz .Lclone_vm_parent\n"
+    "  xor %rbp, %rbp\n"
+    "  mov %r13, %rdi\n"
+    "  call *%r12\n"
+    "  mov %eax, %edi\n"
+    "  mov $231, %eax\n"
+    "  syscall\n"
+    "  hlt\n"
+    ".Lclone_vm_parent:\n"
+    "  pop %r14\n"
+    "  pop %r13\n"
+    "  pop %r12\n"
+    "  pop %rbx\n"
+    "  pop %rbp\n"
+    "  ret\n"
+    ".size kbox_clone_vm_bootstrap, .-kbox_clone_vm_bootstrap\n"
+    ".globl kbox_clone_vm_jump_guest\n"
+    ".type kbox_clone_vm_jump_guest,@function\n"
+    "kbox_clone_vm_jump_guest:\n"
+    "  mov %rdi, %rbx\n"
+    "  fxrstor (%rbx)\n"
+    "  mov 656(%rbx), %rdi\n"
+    "  call kbox_syscall_trap_host_arch_prctl_set_fs\n"
+    "  mov 648(%rbx), %rax\n"
+    "  push %rax\n"
+    "  popfq\n"
+    "  mov 512(%rbx), %r8\n"
+    "  mov 520(%rbx), %r9\n"
+    "  mov 528(%rbx), %r10\n"
+    "  mov 544(%rbx), %r12\n"
+    "  mov 552(%rbx), %r13\n"
+    "  mov 560(%rbx), %r14\n"
+    "  mov 568(%rbx), %r15\n"
+    "  mov 576(%rbx), %rdi\n"
+    "  mov 584(%rbx), %rsi\n"
+    "  mov 592(%rbx), %rbp\n"
+    "  mov 608(%rbx), %rdx\n"
+    "  mov 616(%rbx), %rax\n"
+    "  mov 624(%rbx), %rcx\n"
+    "  mov 640(%rbx), %r11\n"
+    "  mov 632(%rbx), %rsp\n"
+    "  mov 600(%rbx), %rbx\n"
+    "  jmp *%r11\n"
+    ".size kbox_clone_vm_jump_guest, .-kbox_clone_vm_jump_guest\n");
+
+static struct kbox_trap_thread_state *clone_vm_child_thread_setup(
+    struct kbox_trap_thread_state *parent_th,
+    struct kbox_syscall_trap_runtime *child_rt, uint64_t host_fs,
+    uint64_t guest_fs)
+{
+    struct kbox_trap_thread_state *cth = NULL;
+    int idx = -1;
+
+    if (!parent_th)
+        return NULL;
+    for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
+        if (&trap_threads[i] == parent_th)
+            continue;
+        if (__atomic_load_n(&trap_threads[i].tid, __ATOMIC_ACQUIRE) == 0) {
+            idx = i;
+            cth = &trap_threads[i];
+            break;
+        }
+    }
+    if (!cth)
+        return NULL;
+    *cth = *parent_th;
+    cth->runtime = child_rt;
+    cth->tid = trap_raw_gettid();
+    cth->host_fs_base = host_fs;
+    cth->guest_fs_base = guest_fs;
+    cth->slot_index = idx;
+    cth->active_ucontext = NULL;
+    cth->alt_stack_base = NULL;
+    cth->alt_stack_top = NULL;
+    cth->signal_state = KBOX_TRAP_SIGNAL_IDLE;
+    cth->emulated_pending = (sigset_t) {0};
+    cth->pending_self_sig = 0;
+    cth->pending_self_kind = 0;
+    cth->pending_self_tgid = 0;
+    cth->pending_self_tid = 0;
+    cth->pending_sigmask_apply = 0;
+    kbox_syscall_trap_thread_setup_altstack(cth);
+    __atomic_store_n(&cth->tid, cth->tid, __ATOMIC_RELEASE);
+    child_rt->thread_state = cth;
+    child_rt->active_ucontext = NULL;
+    return cth;
+}
+
+static int clone_vm_child_main(void *arg)
+{
+    struct kbox_clone_vm_desc *d = (struct kbox_clone_vm_desc *) arg;
+    struct kbox_state_slot *slot;
+    struct kbox_trap_thread_state *cth;
+    struct kbox_syscall_trap_runtime *crt;
+    uint64_t mask;
+
+    if (!d || !d->child_slot || !d->child_rt || !d->parent_th)
+        return 127;
+    slot = d->child_slot;
+    crt = d->child_rt;
+    kbox_state_slot_set_current(slot);
+    slot->owner_pid = getpid();
+    slot->clone_vm_child = 1;
+    slot->trap_stranded_threads = 0;
+    slot->trap_dispatch_gate_owner = 0;
+    slot->trap_dispatch_gate_depth = 0;
+    slot->trap_alt_stack_busy = 0;
+    slot->vfork_parent_active = 0;
+    slot->vfork_parent_mem_fd = -1;
+    slot->vfork_cmd_w = -1;
+    slot->vfork_ack_r = -1;
+    slot->vfork_fd_sock_w = -1;
+    slot->vfork_notify_wfd = -1;
+    slot->active_trap_runtime = crt;
+    crt->pid = getpid();
+    crt->active_ucontext = NULL;
+    crt->thread_state = NULL;
+    crt->has_pending_request = 0;
+    crt->has_pending_dispatch = 0;
+    trap_service_transition(crt, KBOX_TRAP_SERVICE_ORPHANED);
+    kbox_trap_ipc_transition(crt, KBOX_TRAP_IPC_IDLE);
+    if (d->dispatch_stack_top) {
+        __atomic_store_n(&kbox_dispatch_alt_stack_top_v,
+                         d->dispatch_stack_top, __ATOMIC_RELEASE);
+        __atomic_store_n(&kbox_dispatch_alt_required, 1, __ATOMIC_RELEASE);
+    }
+    cth = clone_vm_child_thread_setup(d->parent_th, crt,
+                                      d->parent_th->host_fs_base,
+                                      d->regs.fs_base);
+    if (!cth)
+        return 126;
+    d->child_th = cth;
+    current_dispatch_thread = cth;
+    kbox_lkl_shared_clone_vm_child_reset();
+    mask = d->guest_sigmask & ~(1ULL << (SIGSYS - 1));
+    (void) kbox_syscall_trap_host_syscall6(
+        __NR_rt_sigprocmask, SIG_SETMASK, (uint64_t) (uintptr_t) &mask, 0, 8,
+        0, 0);
+    kbox_clone_vm_jump_guest(&d->regs);
+    return 125;
+}
+
+static int clone_vm_mode(void)
+{
+    const char *v = getenv("KBOX_CLONE_VM");
+
+    if (!v || !*v || strcmp(v, "off") == 0)
+        return 0;
+    if (strcmp(v, "require") == 0)
+        return 2;
+    return 1;
+}
+#endif /* __x86_64__ && !KBOX_UNIT_TEST */
+
+
+#if defined(__x86_64__) && !defined(KBOX_UNIT_TEST)
+static void *clone_vm_map_stack(size_t len)
+{
+    long r = (long) kbox_syscall_trap_host_syscall6(
+        __NR_mmap, 0, (uint64_t) len, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, (uint64_t) (int64_t) -1, 0);
+
+    if (r < 0 && r > -4096)
+        return NULL;
+    return (void *) (uintptr_t) r;
+}
+
+static void clone_vm_unmap_stack(void *base, size_t len)
+{
+    if (!base)
+        return;
+    (void) kbox_syscall_trap_host_syscall6(
+        __NR_munmap, (uint64_t) (uintptr_t) base, (uint64_t) len, 0, 0, 0, 0);
+}
+
+static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack)
+{
+    struct kbox_trap_thread_state *pth = trap_thread_from_override_or_tid();
+    struct kbox_syscall_trap_runtime *prt = pth ? pth->runtime : NULL;
+    ucontext_t *uc = pth ? (ucontext_t *) pth->active_ucontext : NULL;
+    struct kbox_state_slot *parent_slot;
+    struct kbox_state_slot *child_slot;
+    struct kbox_syscall_trap_runtime *child_rt;
+    struct kbox_clone_vm_desc desc;
+    struct kbox_lkl_shared_tls_snapshot lkl_snap;
+    struct kbox_trap_thread_state *saved_current;
+    void *saved_dispatch_top;
+    int saved_alt_required;
+    int saved_errno;
+    void *disp_base;
+    void *disp_top;
+    void *boot_top;
+    int64_t rc;
+    uint64_t flags;
+
+    if (!pth || !prt || !uc)
+        return -ENODEV;
+    parent_slot = kbox_state_slot_current();
+    if (!parent_slot)
+        return -ENODEV;
+    child_slot = kbox_state_slot_clone(parent_slot, 0);
+    if (!child_slot)
+        return -ENOMEM;
+    if (child_slot->index <= 0 || child_slot->index >= KBOX_STATE_SLOT_MAX) {
+        kbox_state_slot_release(child_slot);
+        return -ENOMEM;
+    }
+    child_rt = &g_clone_vm_runtimes[child_slot->index];
+    *child_rt = *prt;
+    child_rt->thread_state = NULL;
+    child_rt->active_ucontext = NULL;
+    child_rt->pid = 0;
+    child_rt->has_pending_request = 0;
+    child_rt->has_pending_dispatch = 0;
+
+    disp_base = clone_vm_map_stack(KBOX_DISPATCH_ALT_STACK_SIZE);
+    if (!disp_base) {
+        kbox_state_slot_release(child_slot);
+        return -ENOMEM;
+    }
+    disp_top = (void *) (((uintptr_t) disp_base + KBOX_DISPATCH_ALT_STACK_SIZE) &
+                         ~(uintptr_t) 15);
+    memset(&desc, 0, sizeof(desc));
+    desc.parent_slot = parent_slot;
+    desc.child_slot = child_slot;
+    desc.parent_rt = prt;
+    desc.child_rt = child_rt;
+    desc.parent_th = pth;
+    desc.small_stack = small_stack;
+    desc.dispatch_stack_base = disp_base;
+    desc.dispatch_stack_top = disp_top;
+
+    desc.regs.r8 = (uint64_t) uc->uc_mcontext.gregs[REG_R8];
+    desc.regs.r9 = (uint64_t) uc->uc_mcontext.gregs[REG_R9];
+    desc.regs.r10 = (uint64_t) uc->uc_mcontext.gregs[REG_R10];
+    desc.regs.r11 = (uint64_t) uc->uc_mcontext.gregs[REG_R11];
+    desc.regs.r12 = (uint64_t) uc->uc_mcontext.gregs[REG_R12];
+    desc.regs.r13 = (uint64_t) uc->uc_mcontext.gregs[REG_R13];
+    desc.regs.r14 = (uint64_t) uc->uc_mcontext.gregs[REG_R14];
+    desc.regs.r15 = (uint64_t) uc->uc_mcontext.gregs[REG_R15];
+    desc.regs.rdi = (uint64_t) uc->uc_mcontext.gregs[REG_RDI];
+    desc.regs.rsi = (uint64_t) uc->uc_mcontext.gregs[REG_RSI];
+    desc.regs.rbp = (uint64_t) uc->uc_mcontext.gregs[REG_RBP];
+    desc.regs.rbx = (uint64_t) uc->uc_mcontext.gregs[REG_RBX];
+    desc.regs.rdx = (uint64_t) uc->uc_mcontext.gregs[REG_RDX];
+    desc.regs.rax = 0;
+    desc.regs.rcx = (uint64_t) uc->uc_mcontext.gregs[REG_RCX];
+    desc.regs.rsp = child_stack ? child_stack
+                                : (uint64_t) uc->uc_mcontext.gregs[REG_RSP];
+    desc.regs.rip = (uint64_t) uc->uc_mcontext.gregs[REG_RIP];
+    desc.regs.eflags = (uint64_t) uc->uc_mcontext.gregs[REG_EFL];
+    desc.regs.fs_base = pth->guest_fs_base;
+    if (uc->uc_mcontext.fpregs)
+        memcpy(desc.regs.fx, uc->uc_mcontext.fpregs, sizeof(desc.regs.fx));
+    else
+        memset(desc.regs.fx, 0, sizeof(desc.regs.fx));
+    memcpy(&desc.guest_sigmask, &uc->uc_sigmask, sizeof(desc.guest_sigmask));
+
+    child_slot->active_trap_runtime = child_rt;
+    child_slot->trap_stranded_threads = 0;
+    child_slot->trap_dispatch_gate_owner = 0;
+    child_slot->trap_dispatch_gate_depth = 0;
+    child_slot->trap_alt_stack_busy = 0;
+    child_slot->vfork_parent_active = 0;
+
+    saved_errno = errno;
+    saved_current = current_dispatch_thread;
+    saved_dispatch_top =
+        __atomic_load_n(&kbox_dispatch_alt_stack_top_v, __ATOMIC_ACQUIRE);
+    saved_alt_required =
+        __atomic_load_n(&kbox_dispatch_alt_required, __ATOMIC_ACQUIRE);
+    kbox_lkl_shared_tls_save(&lkl_snap);
+    vfork_save_active_guest_stack();
+
+    boot_top = (void *) (((uintptr_t) g_clone_vm_boot_stack +
+                          sizeof(g_clone_vm_boot_stack)) &
+                         ~(uintptr_t) 15);
+    flags = KBOX_CLONE_VM_FLAG | KBOX_CLONE_VFORK_FLAG | (uint64_t) SIGCHLD;
+    rc = kbox_clone_vm_bootstrap(clone_vm_child_main, &desc, boot_top, flags);
+
+    errno = saved_errno;
+    kbox_lkl_shared_tls_restore(&lkl_snap);
+    kbox_state_slot_set_current(parent_slot);
+    current_dispatch_thread = saved_current;
+    __atomic_store_n(&kbox_dispatch_alt_stack_top_v, saved_dispatch_top,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&kbox_dispatch_alt_required, saved_alt_required,
+                     __ATOMIC_RELEASE);
+    if (desc.child_th) {
+        __atomic_store_n(&desc.child_th->tid, 0, __ATOMIC_RELEASE);
+        desc.child_th->runtime = NULL;
+        desc.child_th->active_ucontext = NULL;
+        desc.child_th->alt_stack_base = NULL;
+        desc.child_th->alt_stack_top = NULL;
+    }
+    clone_vm_unmap_stack(disp_base, KBOX_DISPATCH_ALT_STACK_SIZE);
+    kbox_state_slot_release(child_slot);
+    vfork_restore_active_guest_stack();
+    return rc;
+}
+#endif
+
 /* vfork with parent suspension, using fork+pipe because the shared-LKL
  * child has its own address space (userspace exec rewrites mappings).  The
  * parent blocks on the pipe until the child exits (kernel closes the write
  * end) or successfully execs (trap_userspace_exec closes it). */
-int64_t kbox_syscall_trap_host_vfork_suspended_now(void)
+int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
+                                                   int small_stack)
 {
+#if defined(__x86_64__) && !defined(KBOX_UNIT_TEST)
+    int clone_mode = clone_vm_mode();
+    if (clone_mode) {
+        struct kbox_trap_thread_state *pth = trap_thread_from_override_or_tid();
+        struct kbox_syscall_trap_runtime *prt = pth ? pth->runtime : NULL;
+        int is_trap = prt && prt->last_request_state == KBOX_CACHE_VALID &&
+                      prt->last_request.source == KBOX_SYSCALL_SOURCE_TRAP;
+
+        if (is_trap && kbox_lkl_shared_active()) {
+            int64_t vr = clone_vm_trap_vfork(child_stack, small_stack);
+            if (vr != -ENODEV)
+                return vr;
+        }
+        if (clone_mode == 2)
+            return -ENOTSUP;
+        /* auto: fall through to the existing COW+sync-back path */
+    }
+#else
+    (void) child_stack;
+    (void) small_stack;
+#endif
     int p[2];
     int cp[2] = {-1, -1};
     int ap[2] = {-1, -1};
@@ -3678,7 +4087,7 @@ static int64_t host_syscall(const ucontext_t *uc)
             kbox_syscall_trap_vfork_child_exit_group(
                 (int) uc->uc_mcontext.gregs[REG_RDI]);
         }
-        if (__atomic_load_n(&trap_stranded_threads, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE)) {
             /* Multi-threaded guest: exit(2) terminates only the calling
              * thread; use the real __NR_exit instead of exit_group. */
             return kbox_syscall_trap_host_syscall6(
@@ -3729,7 +4138,7 @@ static int64_t host_syscall(const ucontext_t *uc)
     }
     if (nr == __NR_vfork) {
         if (kbox_lkl_shared_active())
-            return kbox_syscall_trap_host_vfork_suspended_now();
+            return kbox_syscall_trap_host_vfork_suspended_now(0, 0);
         return kbox_syscall_trap_host_vfork_now();
     }
 
@@ -3960,9 +4369,12 @@ trap_sigsys_body(int signo, siginfo_t *info, void *ucontext_ptr)
 
 #if defined(__x86_64__)
     guest_fs = read_host_fs_base();
-    th = trap_thread_lookup_guest_fs(guest_fs);
+    /* Prefer the current host tid: a true CLONE_VM child shares the guest FS
+     * base with its suspended parent, so guest-FS lookup alone would bind the
+     * child's traps to the parent's thread state/runtime. */
+    th = trap_thread_lookup_tid(trap_raw_gettid());
     if (!th)
-        th = trap_thread_lookup_tid(trap_raw_gettid());
+        th = trap_thread_lookup_guest_fs(guest_fs);
 #else
     th = trap_thread_lookup_tid(trap_raw_gettid());
 #endif
@@ -4118,12 +4530,12 @@ trap_sigsys_handler(int signo, siginfo_t *info, void *ucontext_ptr)
         uintptr_t base = top_addr - KBOX_DISPATCH_ALT_STACK_SIZE;
 
         if (!(sp > base && sp <= top_addr)) {
-            while (__atomic_exchange_n(&trap_alt_stack_busy, 1,
+            while (__atomic_exchange_n(&kt_trap_alt_stack_busy, 1,
                                        __ATOMIC_ACQUIRE))
                 __asm__ volatile("pause");
             kbox_trap_call_on_alt_stack(top, trap_sigsys_body, signo,
                                         info, ucontext_ptr);
-            __atomic_store_n(&trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
             return;
         }
     }

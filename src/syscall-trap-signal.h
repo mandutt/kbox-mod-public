@@ -48,7 +48,8 @@ int64_t kbox_syscall_trap_host_clone3_now(const void *uargs, size_t size);
 #if defined(__x86_64__)
 int64_t kbox_syscall_trap_host_fork_now(void);
 int64_t kbox_syscall_trap_host_vfork_now(void);
-int64_t kbox_syscall_trap_host_vfork_suspended_now(void);
+int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
+                                                   int small_stack);
 void kbox_syscall_trap_vfork_child_exec(void);
 void kbox_rewrite_vfork_guest_frame_snapshot(void);
 void kbox_rewrite_vfork_guest_frame_restore(void);

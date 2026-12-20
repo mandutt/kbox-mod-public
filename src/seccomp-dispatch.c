@@ -11685,7 +11685,7 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
         if (request_uses_trap_signals(req) && kbox_lkl_shared_active() &&
             (cflags & CLONE_VFORK) && !(cflags & CLONE_THREAD)) {
             uint64_t child_stack = kbox_syscall_request_arg(req, 1);
-            int64_t vf = kbox_syscall_trap_host_vfork_suspended_now();
+            int64_t vf = kbox_syscall_trap_host_vfork_suspended_now(child_stack, 0);
             struct kbox_dispatch d;
 
             if (vf < 0)

@@ -53,6 +53,7 @@ struct kbox_state_slot {
     int trap_dispatch_gate_owner;
     int trap_dispatch_gate_depth;
     int trap_alt_stack_busy;
+    int clone_vm_child;
     struct kbox_syscall_trap_runtime *active_trap_runtime;
     struct kbox_rewrite_runtime *active_rewrite_runtime;
 
