@@ -1901,19 +1901,20 @@ fail:
 static int kbox_supervisor_vm_prepare(const struct kbox_image_args *args)
 {
     const char *v = getenv("KBOX_SUPERVISOR_VM");
+    int auto_mode;
     int require;
     int supported = 0;
 
-    if (!v || !*v || strcmp(v, "0") == 0 || strcmp(v, "off") == 0)
+    if (v && *v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0))
         return 0;
-    if (strcmp(v, "auto") != 0 && strcmp(v, "require") != 0 &&
-        strcmp(v, "1") != 0) {
+    auto_mode = (!v || !*v || strcmp(v, "auto") == 0);
+    if (!auto_mode && strcmp(v, "require") != 0 && strcmp(v, "1") != 0) {
         fprintf(stderr,
                 "kbox: invalid KBOX_SUPERVISOR_VM=%s (use off|auto|require)\n",
                 v);
         return -1;
     }
-    require = strcmp(v, "require") == 0;
+    require = v && strcmp(v, "require") == 0;
 #if defined(__x86_64__)
     supported = args && args->syscall_mode == KBOX_SYSCALL_MODE_SECCOMP &&
                 kbox_lkl_shared_active();
@@ -1928,6 +1929,8 @@ static int kbox_supervisor_vm_prepare(const struct kbox_image_args *args)
         (void) setenv("KBOX_SUPERVISOR_VM", "0", 1);
         return 0;
     }
+    if (auto_mode)
+        (void) setenv("KBOX_SUPERVISOR_VM", "1", 1);
     return 0;
 }
 
