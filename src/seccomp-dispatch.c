@@ -2156,7 +2156,9 @@ int ensure_proc_self_fd_dir(struct kbox_supervisor_ctx *ctx)
     return ctx->proc_self_fd_dirfd;
 }
 
-int ensure_proc_mem_fd(struct kbox_supervisor_ctx *ctx)
+static pthread_mutex_t g_proc_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int ensure_proc_mem_fd_locked(struct kbox_supervisor_ctx *ctx)
 {
     char path[64];
 
@@ -2170,6 +2172,31 @@ int ensure_proc_mem_fd(struct kbox_supervisor_ctx *ctx)
     return ctx->proc_mem_fd;
 }
 
+int ensure_proc_mem_fd(struct kbox_supervisor_ctx *ctx)
+{
+    int fd;
+
+    pthread_mutex_lock(&g_proc_mem_lock);
+    fd = ensure_proc_mem_fd_locked(ctx);
+    pthread_mutex_unlock(&g_proc_mem_lock);
+    return fd;
+}
+
+/* Close and forget the cached /proc/<child>/mem FD.  Must be serialized with
+ * metadata writes because worker threads may otherwise keep using an FD that
+ * still refers to the pre-exec mm (pwrite returns short/0 => spurious EIO). */
+void kbox_proc_mem_fd_invalidate(struct kbox_supervisor_ctx *ctx)
+{
+    if (!ctx)
+        return;
+    pthread_mutex_lock(&g_proc_mem_lock);
+    if (ctx->proc_mem_fd >= 0) {
+        close(ctx->proc_mem_fd);
+        ctx->proc_mem_fd = -1;
+    }
+    pthread_mutex_unlock(&g_proc_mem_lock);
+}
+
 int guest_mem_write_small_metadata(const struct kbox_supervisor_ctx *ctx,
                                    pid_t pid,
                                    uint64_t remote_addr,
@@ -2180,6 +2207,7 @@ int guest_mem_write_small_metadata(const struct kbox_supervisor_ctx *ctx,
         (struct kbox_supervisor_ctx *) ctx;
     ssize_t n;
     int fd;
+    int saved_errno;
 
     if (!ctx || !in)
         return -EFAULT;
@@ -2191,15 +2219,25 @@ int guest_mem_write_small_metadata(const struct kbox_supervisor_ctx *ctx,
         ctx->active_guest_mem_backend != KBOX_GUEST_MEM_PROCESS_VM)
         return guest_mem_write(ctx, pid, remote_addr, in, len);
 
-    fd = ensure_proc_mem_fd(mutable_ctx);
-    if (fd < 0)
+    pthread_mutex_lock(&g_proc_mem_lock);
+    fd = ensure_proc_mem_fd_locked(mutable_ctx);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_proc_mem_lock);
         return guest_mem_write(ctx, pid, remote_addr, in, len);
-
+    }
     n = pwrite(fd, in, len, (off_t) remote_addr);
-    if (n < 0)
+    saved_errno = errno;
+    pthread_mutex_unlock(&g_proc_mem_lock);
+    if (n < 0) {
+        errno = saved_errno;
         return guest_mem_write(ctx, pid, remote_addr, in, len);
-    if ((size_t) n != len)
-        return -EIO;
+    }
+    if ((size_t) n != len) {
+        /* A cached /proc/<pid>/mem FD can still refer to the pre-exec mm
+         * (short/0 write).  Drop it and retry via process_vm_writev. */
+        kbox_proc_mem_fd_invalidate(mutable_ctx);
+        return guest_mem_write(ctx, pid, remote_addr, in, len);
+    }
     return 0;
 }
 

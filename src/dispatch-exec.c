@@ -2169,10 +2169,7 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
          * handles via the AT_EMPTY_PATH CONTINUE fast path. */
         kbox_dispatch_record_exe(ctx, exe_record);
         close_cloexec_with_writeback(ctx, pid);
-        if (ctx->proc_mem_fd >= 0) {
-            close(ctx->proc_mem_fd);
-            ctx->proc_mem_fd = -1;
-        }
+        kbox_proc_mem_fd_invalidate(ctx);
         if (ctx->verbose)
             fprintf(stderr,
                     "kbox: exec %s: vfork-shared supervisor handoff fd=%d\n",
@@ -2299,12 +2296,9 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
     /* Invalidate the cached /proc/pid/mem FD. After exec, the kernel may revoke
      * access to the old FD even though the PID is the same (credential check
      * against the new binary). Forcing a reopen on the next write ensures we
-     * have valid access.
+     * have valid access. Serialized with concurrent worker metadata writes.
      */
-    if (ctx->proc_mem_fd >= 0) {
-        close(ctx->proc_mem_fd);
-        ctx->proc_mem_fd = -1;
-    }
+    kbox_proc_mem_fd_invalidate(ctx);
 
     return kbox_dispatch_continue();
 }

@@ -303,6 +303,7 @@ long allocate_passthrough_hostonly_fd(struct kbox_supervisor_ctx *ctx);
 long next_hostonly_fd_hint(const struct kbox_supervisor_ctx *ctx);
 int ensure_proc_self_fd_dir(struct kbox_supervisor_ctx *ctx);
 int ensure_proc_mem_fd(struct kbox_supervisor_ctx *ctx);
+void kbox_proc_mem_fd_invalidate(struct kbox_supervisor_ctx *ctx);
 
 /* Stat ABI conversion. */
 
