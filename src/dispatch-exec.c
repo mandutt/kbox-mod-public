@@ -1850,8 +1850,9 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
     if (kbox_state_slot_get()->clone_vm_child) {
         fprintf(stderr,
                 "kbox: %s in CLONE_VM vfork child is unsupported in "
-                "trap/rewrite runtime; use --syscall-mode seccomp "
-                "(supervisor-VM) or KBOX_CLONE_VM=off for the COW fallback\n",
+                "trap/rewrite runtime; use KBOX_CLONE_VM=auto|off (COW+exec "
+                "fallback), --syscall-mode seccomp (supervisor-VM), or "
+                "KBOX_CLONE_VM=require only for exit-only true-VM workloads\n",
                 is_execveat ? "execveat" : "execve");
         return kbox_dispatch_errno(ENOTSUP);
     }

@@ -4083,6 +4083,12 @@ static int clone_vm_mode(void)
 
     if (!v || !*v || strcmp(v, "off") == 0)
         return 0;
+    /* "auto" must be exec-safe: in-process trap/rewrite true CLONE_VM cannot
+     * host-exec (persistent seccomp filter), so auto uses the COW+sync-back
+     * vfork path which supports userspace exec.  Explicit "require"/"on"/"1"
+     * selects the raw CLONE_VM exit-only path for validation. */
+    if (strcmp(v, "auto") == 0)
+        return 0;
     if (strcmp(v, "require") == 0)
         return 2;
     return 1;
