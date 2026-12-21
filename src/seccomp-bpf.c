@@ -876,9 +876,25 @@ install_seccomp_trap_ranges_ex(
             KBOX_BPF_RET | KBOX_BPF_K, KBOX_SECCOMP_RET_ALLOW);    \
     } while (0)
 
-    /* rt_sigreturn was already allowed before the IP gate; only sendmsg
-     * remains as a post-gate constant allow. */
-    EMIT_ALLOW(h->sendmsg);
+    /* rt_sigreturn was already allowed before the IP gate.  sendmsg must be
+     * mediated for shadow sockets (FDs >= KBOX_SHADOW_SOCKET_FD_MIN) so
+     * SCM_RIGHTS LKL virtual FDs are translated; ordinary low host FDs stay
+     * on the fast ALLOW path. */
+    if (h->sendmsg >= 0) {
+        filter[idx++] = (struct kbox_sock_filter) KBOX_BPF_JUMP(
+            KBOX_BPF_JMP | KBOX_BPF_JEQ | KBOX_BPF_K, (unsigned int) h->sendmsg,
+            0, 4);
+        filter[idx++] = (struct kbox_sock_filter) KBOX_BPF_STMT(
+            KBOX_BPF_LD | KBOX_BPF_W | KBOX_BPF_ABS,
+            KBOX_SECCOMP_DATA_ARG0_LO_OFFSET);
+        filter[idx++] = (struct kbox_sock_filter) KBOX_BPF_JUMP(
+            KBOX_BPF_JMP | KBOX_BPF_JGE | KBOX_BPF_K,
+            KBOX_SHADOW_SOCKET_FD_MIN, 1, 0);
+        filter[idx++] = (struct kbox_sock_filter) KBOX_BPF_STMT(
+            KBOX_BPF_RET | KBOX_BPF_K, KBOX_SECCOMP_RET_ALLOW);
+        filter[idx++] = (struct kbox_sock_filter) KBOX_BPF_STMT(
+            KBOX_BPF_RET | KBOX_BPF_K, KBOX_SECCOMP_RET_TRAP);
+    }
 #undef EMIT_ALLOW
 
     emit_fd_fast_or_default(filter, &idx, h->read, KBOX_FD_FAST_BASE,

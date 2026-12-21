@@ -438,6 +438,30 @@ static pid_t unix_slot_peer_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
     return 0;
 }
 
+static pid_t unix_slot_peer_real_inode(struct kbox_supervisor_ctx *ctx,
+                                       long lkl_fd)
+{
+    NET_SHARED_LOCK();
+    struct kbox_lkl_stat st;
+    uint64_t dev, ino;
+
+    if (!ctx || !ctx->sysnrs || lkl_fd < 0)
+        return 0;
+    if (kbox_lkl_fstat(ctx->sysnrs, lkl_fd, &st) != 0)
+        return 0;
+    if ((st.st_mode & 0170000) != 0140000)
+        return 0;
+    dev = st.st_dev;
+    ino = st.st_ino;
+    for (int i = 0; i < KBOX_UNIX_SLOT_MAX; i++) {
+        struct kbox_unix_slot *s = &g_unix_slots[i];
+        if (s->used && s->has_inode && s->sock_dev == dev &&
+            s->sock_ino == ino && s->peer_real > 0)
+            return s->peer_real;
+    }
+    return 0;
+}
+
 static pid_t unix_req_vpid(const struct kbox_supervisor_ctx *ctx,
                            const struct kbox_syscall_request *req)
 {
@@ -1178,6 +1202,8 @@ struct kbox_dispatch forward_getsockopt(const struct kbox_syscall_request *req,
             known_peer = unix_slot_peer_inode(ctx, lkl_fd);
         if (known_peer <= 0) {
             pid_t pr = unix_slot_peer_real(lkl_fd);
+            if (pr <= 0)
+                pr = unix_slot_peer_real_inode(ctx, lkl_fd);
             if (pr > 0) {
                 known_peer = unix_real_to_vpid(ctx, pr);
                 if (known_peer <= 0 &&
@@ -2483,8 +2509,7 @@ struct kbox_dispatch forward_recvmsg(const struct kbox_syscall_request *req,
     if (kbox_fd_table_is_opath(ctx->fd_table, fd))
         return kbox_dispatch_errno(EBADF);
 
-    if (lkl_fd == KBOX_LKL_FD_SHADOW_ONLY &&
-        !request_uses_trap_signals(req)) {
+    if (lkl_fd == KBOX_LKL_FD_SHADOW_ONLY) {
         int sup = kbox_fd_table_get_sup_fd(ctx->fd_table, fd);
         uint64_t msg_ptr = kbox_syscall_request_arg(req, 1);
         if (sup >= 0 && msg_ptr != 0) {
