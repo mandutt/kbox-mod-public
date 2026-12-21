@@ -5450,13 +5450,20 @@ int64_t kbox_syscall_rewrite_x86_64_dispatch(uint64_t origin_addr,
     struct kbox_dispatch dispatch;
     struct kbox_rewrite_runtime *runtime = load_active_rewrite_runtime();
 
-    g_rw_vfork_frame_addr =
-        args ? (unsigned char *) ((uintptr_t) args - 8) - 64 : NULL;
-    g_rw_vfork_need_caller_frame = 0;
-    if (runtime && runtime->ctx && runtime->ctx->host_nrs) {
-        const struct kbox_host_nrs *h = runtime->ctx->host_nrs;
-        if (nr == (uint64_t) h->clone || nr == (uint64_t) h->clone3)
-            g_rw_vfork_need_caller_frame = 1;
+    /* Only vfork/clone/clone3 need the saved guest frame pointer.  Writing
+     * it on every syscall made all guest threads store to the same shared
+     * state-slot cacheline (the args pointer differs per stack), causing
+     * cross-CPU ping-pong on hot paths such as getpid and pread. */
+    {
+        const struct kbox_host_nrs *h =
+            (runtime && runtime->ctx) ? runtime->ctx->host_nrs : NULL;
+        if (h && (nr == (uint64_t) h->vfork || nr == (uint64_t) h->clone ||
+                  nr == (uint64_t) h->clone3)) {
+            g_rw_vfork_frame_addr =
+                args ? (unsigned char *) ((uintptr_t) args - 8) - 64 : NULL;
+            g_rw_vfork_need_caller_frame =
+                (nr == (uint64_t) h->clone || nr == (uint64_t) h->clone3);
+        }
     }
     if (!runtime || !runtime->ctx || !args ||
         !kbox_rewrite_origin_map_contains(&runtime->origin_map, origin_addr)) {
