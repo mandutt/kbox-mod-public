@@ -182,6 +182,9 @@ struct kbox_fd_entry *kbox_fd_table_find_shadow_ino(
 int kbox_fd_table_shadow_entries(const struct kbox_fd_table *t,
                                struct kbox_fd_entry **out, int max);
 long kbox_fd_table_insert(struct kbox_fd_table *t, long lkl_fd, int mirror_tty);
+long kbox_fd_table_insert_open_ex(struct kbox_fd_table *t, long lkl_fd,
+                                  int mirror_tty, int lkl_tty, int cloexec,
+                                  int opath, const char *guest_path);
 long kbox_fd_table_insert_fast(struct kbox_fd_table *t,
                                long lkl_fd,
                                int mirror_tty);

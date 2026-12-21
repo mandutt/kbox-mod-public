@@ -161,6 +161,7 @@ extern void *lkl_m1_shmem_map_base(void *va) __attribute__((weak));
 extern void lkl_m1_retire_host_task(void) __attribute__((weak));
 extern void *lkl_m1_current_host_task(void) __attribute__((weak));
 extern void lkl_m1_retire_host_task_ptr(void *taskp) __attribute__((weak));
+extern int lkl_m1_nr_cpus(void) __attribute__((weak));
 
 int kbox_lkl_shared_prepare(void)
 {
@@ -276,11 +277,11 @@ static long kbox_shared_retire_host_task_trampoline(void *arg)
     return 0;
 }
 
-void kbox_lkl_shared_retire_host_task(void)
+void kbox_lkl_retire_current_host_task(void)
 {
     void *top;
 
-    if (!g_lkl_shared_ready || !lkl_m1_retire_host_task)
+    if (!lkl_m1_retire_host_task)
         return;
     top = kbox_shared_stack_top();
     if (top) {
@@ -289,6 +290,13 @@ void kbox_lkl_shared_retire_host_task(void)
         return;
     }
     (void) kbox_shared_retire_host_task_trampoline(NULL);
+}
+
+void kbox_lkl_shared_retire_host_task(void)
+{
+    if (!g_lkl_shared_ready)
+        return;
+    kbox_lkl_retire_current_host_task();
 }
 
 void *kbox_lkl_shared_current_host_task(void)
@@ -324,6 +332,19 @@ int kbox_lkl_shared_retire_task_ptr(void *task)
 int kbox_lkl_shared_active(void)
 {
     return g_lkl_shared_ready;
+}
+
+int kbox_lkl_nr_cpus(void)
+{
+    int n = 1;
+
+    if (lkl_m1_nr_cpus)
+        n = lkl_m1_nr_cpus();
+    if (n < 1)
+        n = 1;
+    if (n > 64)
+        n = 64;
+    return n;
 }
 
 void kbox_lkl_shared_keeper_mark(void)
@@ -562,11 +583,17 @@ int kbox_lkl_shared_release_stack_pid(pid_t pid)
     return freed;
 }
 
+extern void kbox_lkl_call_pre(void) __attribute__((weak));
+extern void kbox_lkl_call_post(void) __attribute__((weak));
+
 long lkl_syscall6(long nr, long a1, long a2, long a3, long a4, long a5,
                   long a6)
 {
     long args[6] = {a1, a2, a3, a4, a5, a6};
+    long ret;
 
+    if (kbox_lkl_call_pre)
+        kbox_lkl_call_pre();
     if (g_lkl_shared_ready) {
         void *top = kbox_shared_stack_top();
 
@@ -575,10 +602,15 @@ long lkl_syscall6(long nr, long a1, long a2, long a3, long a4, long a5,
 
             kbox_shared_call_on_stack(top, kbox_shared_syscall_trampoline,
                                       &ca);
-            return ca.ret;
+            ret = ca.ret;
+            goto out;
         }
     }
-    return lkl_syscall(nr, args);
+    ret = lkl_syscall(nr, args);
+out:
+    if (kbox_lkl_call_post)
+        kbox_lkl_call_post();
+    return ret;
 }
 
 const char *kbox_err_text(long code)
@@ -586,12 +618,41 @@ const char *kbox_err_text(long code)
     return lkl_strerror((int) code);
 }
 
+static int kbox_lkl_want_cpus(const char **mode_out)
+{
+    const char *smp = getenv("KBOX_LKL_SMP");
+    const char *nr = getenv("KBOX_LKL_NR_CPUS");
+    int off = smp && (strcmp(smp, "0") == 0 || strcmp(smp, "off") == 0);
+    int want = 0;
+
+    if (mode_out)
+        *mode_out = smp;
+    if (off)
+        return 1;
+    if (nr && *nr)
+        want = atoi(nr);
+    else if (smp && (strcmp(smp, "auto") == 0 || strcmp(smp, "1") == 0 ||
+                     strcmp(smp, "on") == 0 || strcmp(smp, "require") == 0)) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        want = n > 0 ? (int) n : 2;
+    }
+    if (want < 0)
+        want = 0;
+    if (want > 64)
+        want = 64;
+    return want;
+}
+
 int kbox_boot_kernel(const char *cmdline)
 {
     const char *effective = cmdline;
-    char buf[512];
+    char buf[768];
     int ret;
     sigset_t mask;
+    const char *smp_mode = NULL;
+    int want_cpus = kbox_lkl_want_cpus(&smp_mode);
+    const char *base = cmdline ? cmdline : "";
+    const char *cons = NULL;
 
     /* Block SIGCHLD before booting LKL so that all kernel threads created
      * by lkl_start_kernel inherit the blocked mask.
@@ -600,13 +661,24 @@ int kbox_boot_kernel(const char *cmdline)
     sigaddset(&mask, SIGCHLD);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
 
-    if (!cmdline || !*cmdline) {
-        effective = "console=null";
-    } else if (!strstr(cmdline, "console=")) {
-        const char *cons = getenv("KBOX_LKL_CONSOLE");
+    if (!strstr(base, "console=")) {
+        const char *env_cons = getenv("KBOX_LKL_CONSOLE");
+        cons = env_cons && *env_cons ? env_cons : "console=null";
+    }
+    if (smp_mode && strcmp(smp_mode, "require") == 0 && want_cpus < 2) {
+        fprintf(stderr, "kbox: KBOX_LKL_SMP=require needs at least 2 CPUs\n");
+        return -1;
+    }
+    if (cons || (want_cpus > 0 && !strstr(base, "lkl_nr_cpus="))) {
+        size_t off = 0;
 
-        snprintf(buf, sizeof(buf), "%s %s", cmdline,
-                 cons && *cons ? cons : "console=null");
+        if (base[0])
+            off += (size_t) snprintf(buf + off, sizeof(buf) - off, "%s ", base);
+        if (cons)
+            off += (size_t) snprintf(buf + off, sizeof(buf) - off, "%s ", cons);
+        if (want_cpus > 0 && !strstr(base, "lkl_nr_cpus="))
+            (void) snprintf(buf + off, sizeof(buf) - off, "lkl_nr_cpus=%d",
+                            want_cpus);
         effective = buf;
     }
 

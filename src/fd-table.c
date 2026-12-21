@@ -9,6 +9,7 @@
 #include "state-slot.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -84,17 +85,155 @@ static struct kbox_guest_path *shared_path_slot(struct kbox_shared_path_pool_hdr
                                            KBOX_SHARED_PATH_POOL_SLOT_BYTES);
 }
 
+
+/* Process-local rwlock protecting public fd-table operations.  Readers may
+ * run concurrently; mutators take the write lock.  Writer recursion and
+ * read-under-write are tracked per thread so nested public helpers work. */
+static pthread_rwlock_t g_fd_table_rwlock;
+static pthread_once_t g_fd_table_once = PTHREAD_ONCE_INIT;
+static __thread int g_fd_write_held;
+static __thread int g_fd_read_held;
+static int g_fd_table_nolock = -1;
+static int g_fd_rw_pthread = -1;
+static volatile int g_fd_rw_state; /* bit0 writer, bits1+ readers */
+static int kbox_fd_rw_use_pthread(void)
+{
+    if (g_fd_rw_pthread < 0)
+        g_fd_rw_pthread = getenv("KBOX_FD_PTHREAD_RWLOCK") != NULL;
+    return g_fd_rw_pthread;
+}
+static void kbox_fd_rw_spin_read_lock(void)
+{
+    for (;;) {
+        int v = __atomic_load_n(&g_fd_rw_state, __ATOMIC_RELAXED);
+        if (v & 1) {
+            __asm__ volatile("pause" ::: "memory");
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&g_fd_rw_state, &v, v + 2, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+    }
+}
+static void kbox_fd_rw_spin_read_unlock(void)
+{
+    __atomic_fetch_sub(&g_fd_rw_state, 2, __ATOMIC_RELEASE);
+}
+static void kbox_fd_rw_spin_write_lock(void)
+{
+    int z = 0;
+    for (;;) {
+        if (__atomic_compare_exchange_n(&g_fd_rw_state, &z, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+        __asm__ volatile("pause" ::: "memory");
+        z = 0;
+    }
+}
+static void kbox_fd_rw_spin_write_unlock(void)
+{
+    __atomic_store_n(&g_fd_rw_state, 0, __ATOMIC_RELEASE);
+}
+static void g_fd_table_init(void)
+{
+    pthread_rwlock_init(&g_fd_table_rwlock, NULL);
+}
+static int g_fd_nolock(void)
+{
+    if (g_fd_table_nolock < 0)
+        g_fd_table_nolock = getenv("KBOX_FD_TABLE_NOLOCK") != NULL;
+    return g_fd_table_nolock;
+}
+static int g_fd_read_nolock = -1;
+static int g_fd_read_nl(void)
+{
+    if (g_fd_read_nolock < 0)
+        g_fd_read_nolock = getenv("KBOX_FD_READ_NOLOCK") != NULL;
+    return g_fd_read_nolock;
+}
+static void g_fd_read_lock(void)
+{
+    if (g_fd_read_nl() || g_fd_nolock() || g_fd_write_held)
+        return;
+    if (g_fd_read_held++ > 0)
+        return;
+    if (kbox_fd_rw_use_pthread()) {
+        pthread_once(&g_fd_table_once, g_fd_table_init);
+        pthread_rwlock_rdlock(&g_fd_table_rwlock);
+    } else {
+        kbox_fd_rw_spin_read_lock();
+    }
+}
+static void g_fd_read_unlock(void)
+{
+    if (g_fd_read_nl() || g_fd_nolock() || g_fd_write_held)
+        return;
+    if (g_fd_read_held <= 0)
+        return;
+    if (--g_fd_read_held == 0) {
+        if (kbox_fd_rw_use_pthread())
+            pthread_rwlock_unlock(&g_fd_table_rwlock);
+        else
+            kbox_fd_rw_spin_read_unlock();
+    }
+}
+static void g_fd_write_lock(void)
+{
+    if (g_fd_nolock())
+        return;
+    if (g_fd_write_held++ > 0)
+        return;
+    if (kbox_fd_rw_use_pthread()) {
+        pthread_once(&g_fd_table_once, g_fd_table_init);
+        pthread_rwlock_wrlock(&g_fd_table_rwlock);
+    } else {
+        kbox_fd_rw_spin_write_lock();
+    }
+}
+static void g_fd_write_unlock(void)
+{
+    if (g_fd_nolock())
+        return;
+    if (g_fd_write_held <= 0)
+        return;
+    if (--g_fd_write_held == 0) {
+        if (kbox_fd_rw_use_pthread())
+            pthread_rwlock_unlock(&g_fd_table_rwlock);
+        else
+            kbox_fd_rw_spin_write_unlock();
+    }
+}
+struct kbox_fd_guard { int mode; };
+static void kbox_fd_guard_cleanup(struct kbox_fd_guard *g)
+{
+    if (g->mode == 1) {
+        g->mode = 0;
+        g_fd_read_unlock();
+    } else if (g->mode == 2) {
+        g->mode = 0;
+        g_fd_write_unlock();
+    }
+}
+#define KBOX_FD_READ_GUARD \
+    struct kbox_fd_guard kbox_fd_guard_var __attribute__((cleanup(kbox_fd_guard_cleanup))) = {1}; \
+    g_fd_read_lock()
+#define KBOX_FD_WRITE_GUARD \
+    struct kbox_fd_guard kbox_fd_guard_var __attribute__((cleanup(kbox_fd_guard_cleanup))) = {2}; \
+    g_fd_write_lock()
+
 static struct kbox_fd_entry *fd_lookup(const struct kbox_fd_table *t, long fd);
 
 static int fd_path_gate = -1;
 
 int kbox_fd_path_enabled(void)
 {
-    if (fd_path_gate < 0) {
-        const char *v = getenv("KBOX_FD_PATH");
-        fd_path_gate = !(v && strcmp(v, "0") == 0);
-    }
-    return fd_path_gate;
+    int v = __atomic_load_n(&fd_path_gate, __ATOMIC_ACQUIRE);
+    if (v >= 0)
+        return v;
+    const char *e = getenv("KBOX_FD_PATH");
+    v = !(e && strcmp(e, "0") == 0);
+    __atomic_store_n(&fd_path_gate, v, __ATOMIC_RELEASE);
+    return v;
 }
 
 static void guest_path_release(struct kbox_guest_path *gp)
@@ -216,6 +355,7 @@ static void fd_path_clear(struct kbox_fd_table *t, long fd)
 
 void kbox_fd_table_clear_guest_path(struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t)
         return;
     fd_path_clear(t, fd);
@@ -246,6 +386,7 @@ static int fd_path_index(const struct kbox_fd_table *t, long fd)
 
 int kbox_fd_table_guest_path_resolved(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     int idx = fd_path_index(t, fd);
     if (idx < 0 || !t->paths[idx].path)
         return -1;
@@ -255,6 +396,7 @@ int kbox_fd_table_guest_path_resolved(const struct kbox_fd_table *t, long fd)
 void kbox_fd_table_set_guest_path_resolved(struct kbox_fd_table *t, long fd,
                                            int resolved)
 {
+    KBOX_FD_WRITE_GUARD;
     int idx = fd_path_index(t, fd);
     if (idx < 0 || !t->paths[idx].path)
         return;
@@ -303,12 +445,15 @@ int kbox_fd_table_set_guest_path(struct kbox_fd_table *t, long fd,
         return -1;
     if (!kbox_fd_path_enabled())
         return 0;
-    e = fd_lookup(t, fd);
-    if (!e || e->lkl_fd == -1)
-        return -1;
     gp = guest_path_new(path);
     if (!gp)
         return -1;
+    KBOX_FD_WRITE_GUARD;
+    e = fd_lookup(t, fd);
+    if (!e || e->lkl_fd == -1) {
+        guest_path_release(gp);
+        return -1;
+    }
     return fd_path_set(t, fd, gp);
 }
 
@@ -321,6 +466,7 @@ const char *kbox_fd_table_get_guest_path(const struct kbox_fd_table *t, long fd)
 int kbox_fd_table_copy_guest_path(struct kbox_fd_table *dst, long dst_fd,
                                   const struct kbox_fd_table *src, long src_fd)
 {
+    KBOX_FD_WRITE_GUARD;
     struct kbox_guest_path *gp;
     struct kbox_fd_entry *de;
 
@@ -501,6 +647,7 @@ void kbox_fd_table_rename_path_prefix(struct kbox_fd_table *t,
                                       const char *old_path,
                                       const char *new_path)
 {
+    KBOX_FD_WRITE_GUARD;
     size_t old_len;
     size_t new_len;
 
@@ -560,6 +707,7 @@ void kbox_fd_table_exchange_path_prefixes(struct kbox_fd_table *t,
                                           const char *path_a,
                                           const char *path_b)
 {
+    KBOX_FD_WRITE_GUARD;
     size_t alen;
     size_t blen;
 
@@ -614,6 +762,7 @@ void kbox_proc_fd_rename_paths(struct kbox_proc_fd_tables *r,
                                const char *old_path,
                                const char *new_path)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
@@ -632,6 +781,7 @@ void kbox_proc_fd_exchange_paths(struct kbox_proc_fd_tables *r,
                                  const char *path_a,
                                  const char *path_b)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
@@ -649,6 +799,7 @@ void kbox_proc_fd_exchange_paths(struct kbox_proc_fd_tables *r,
 void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
                                      const char *path)
 {
+    KBOX_FD_WRITE_GUARD;
     static const char suffix[] = " (deleted)";
     size_t suffix_len = sizeof(suffix) - 1;
 
@@ -692,6 +843,7 @@ void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
 void kbox_proc_fd_mark_path_deleted(struct kbox_proc_fd_tables *r,
                                     const char *path)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
@@ -729,11 +881,11 @@ static struct kbox_fd_entry *fd_lookup(const struct kbox_fd_table *t, long fd)
     if (fd < KBOX_LOW_FD_MAX)
         return (struct kbox_fd_entry *) &t->low_fds[fd];
     if (fd >= KBOX_LOW_FD_MAX && fd < KBOX_FD_BASE + KBOX_FD_TABLE_MAX) {
-        struct kbox_fd_node *n = t->buckets[fd_hash(fd)];
+        struct kbox_fd_node *n = __atomic_load_n(&t->buckets[fd_hash(fd)], __ATOMIC_ACQUIRE);
         while (n) {
             if (n->fd == fd)
                 return &n->e;
-            n = n->next;
+            n = __atomic_load_n(&n->next, __ATOMIC_ACQUIRE);
         }
         return NULL;
     }
@@ -762,6 +914,7 @@ static void clear_fd_entry(struct kbox_fd_entry *e)
 
 void kbox_fd_entry_sync_lifecycle(struct kbox_fd_entry *e)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!e)
         return;
     if (e->lkl_fd == -1)
@@ -827,7 +980,7 @@ static struct kbox_fd_entry *fd_ensure(struct kbox_fd_table *t, long fd)
         n->fd = fd;
         clear_fd_entry(&n->e);
         n->next = NULL;
-        *pp = n;
+        __atomic_store_n(pp, n, __ATOMIC_RELEASE);
         t->node_count++;
         return &n->e;
     }
@@ -836,6 +989,7 @@ static struct kbox_fd_entry *fd_ensure(struct kbox_fd_table *t, long fd)
 
 struct kbox_fd_entry *kbox_fd_table_ensure_entry(struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_WRITE_GUARD;
     return fd_ensure(t, fd);
 }
 
@@ -869,6 +1023,7 @@ struct kbox_fd_entry *kbox_fd_table_find_shadow_ino(
 int kbox_fd_table_shadow_entries(const struct kbox_fd_table *t,
                                  struct kbox_fd_entry **out, int max)
 {
+    KBOX_FD_WRITE_GUARD;
     int n = 0;
     if (!t || !out || max <= 0)
         return 0;
@@ -921,6 +1076,7 @@ long *kbox_fd_table_live_fds(const struct kbox_fd_table *t, size_t *count_out)
 
 void kbox_fd_table_init(struct kbox_fd_table *t)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t)
         return;
     memset(t, 0, sizeof(*t));
@@ -942,6 +1098,7 @@ void kbox_fd_table_init(struct kbox_fd_table *t)
 /* Auto-allocate high virtual FD. */
 long kbox_fd_table_insert(struct kbox_fd_table *t, long lkl_fd, int mirror_tty)
 {
+    KBOX_FD_WRITE_GUARD;
     long base = KBOX_FD_BASE;
     long limit = KBOX_FD_FAST_BASE;
     long start = t->next_fd;
@@ -968,10 +1125,51 @@ long kbox_fd_table_insert(struct kbox_fd_table *t, long lkl_fd, int mirror_tty)
     return -1;
 }
 
+/* Insert an open() result with its metadata and guest path under a single
+ * write-lock section.  The path object is allocated before taking the lock. */
+long kbox_fd_table_insert_open_ex(struct kbox_fd_table *t, long lkl_fd,
+                                  int mirror_tty, int lkl_tty, int cloexec,
+                                  int opath, const char *guest_path)
+{
+    struct kbox_guest_path *gp = NULL;
+    struct kbox_fd_entry *e;
+    long vfd;
+    int have_path = guest_path && guest_path[0] && kbox_fd_path_enabled();
+
+    if (have_path) {
+        gp = guest_path_new(guest_path);
+        have_path = gp != NULL;
+    }
+    KBOX_FD_WRITE_GUARD;
+    if (!t) {
+        if (gp)
+            guest_path_release(gp);
+        return -1;
+    }
+    vfd = kbox_fd_table_insert(t, lkl_fd, mirror_tty);
+    if (vfd < 0) {
+        if (gp)
+            guest_path_release(gp);
+        return -1;
+    }
+    e = fd_lookup(t, vfd);
+    if (e) {
+        e->lkl_tty = lkl_tty ? 1 : 0;
+        e->cloexec = cloexec ? 1 : 0;
+        e->opath = opath ? 1 : 0;
+    }
+    if (have_path) {
+        if (fd_path_set(t, vfd, gp) != 0)
+            guest_path_release(gp);
+    }
+    return vfd;
+}
+
 long kbox_fd_table_insert_fast(struct kbox_fd_table *t,
                                long lkl_fd,
                                int mirror_tty)
 {
+    KBOX_FD_WRITE_GUARD;
     long base = KBOX_FD_FAST_BASE;
     long limit = KBOX_FD_HOSTONLY_BASE;
     long start = t->next_fast_fd;
@@ -1003,6 +1201,7 @@ int kbox_fd_table_insert_at(struct kbox_fd_table *t,
                             long lkl_fd,
                             int mirror_tty)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t || fd < 0)
         return -1;
     if (!(fd < KBOX_LOW_FD_MAX ||
@@ -1049,11 +1248,12 @@ long kbox_fd_table_get_lkl(const struct kbox_fd_table *t, long fd)
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e)
         return -1;
-    return e->lkl_fd;
+    return __atomic_load_n(&e->lkl_fd, __ATOMIC_ACQUIRE);
 }
 
 long kbox_fd_table_remove(struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t)
         return -1;
     struct kbox_fd_entry *e = fd_lookup(t, fd);
@@ -1072,18 +1272,9 @@ long kbox_fd_table_remove(struct kbox_fd_table *t, long fd)
     if (e->sup_fd > 2 && e->sup_fd != closed_fd)
         close(e->sup_fd);
 #endif
-    if (fd < KBOX_LOW_FD_MAX) {
-        clear_fd_entry(e);
-    } else {
-        struct kbox_fd_node **pp = &t->buckets[fd_hash(fd)];
-        struct kbox_fd_node *n = *pp;
-        if (n && n->fd == fd) {
-            *pp = n->next;
-            free(n);
-            if (t->node_count)
-                t->node_count--;
-        }
-    }
+    /* Keep the node allocated (cleared) so lockless readers never follow a
+     * freed pointer.  fd_ensure reuses the same node on the next open. */
+    clear_fd_entry(e);
     if (fd >= KBOX_FD_HOSTONLY_BASE && fd < KBOX_FD_BASE + KBOX_FD_TABLE_MAX &&
         (t->next_hostonly_fd < KBOX_FD_HOSTONLY_BASE ||
          fd < t->next_hostonly_fd))
@@ -1099,6 +1290,7 @@ long kbox_fd_table_remove(struct kbox_fd_table *t, long fd)
 
 bool kbox_fd_table_mirror_tty(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return false;
@@ -1107,6 +1299,7 @@ bool kbox_fd_table_mirror_tty(const struct kbox_fd_table *t, long fd)
 
 void kbox_fd_table_set_cloexec(struct kbox_fd_table *t, long fd, int val)
 {
+    KBOX_FD_WRITE_GUARD;
     struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return;
@@ -1115,6 +1308,7 @@ void kbox_fd_table_set_cloexec(struct kbox_fd_table *t, long fd, int val)
 
 int kbox_fd_table_get_cloexec(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return 0;
@@ -1123,6 +1317,7 @@ int kbox_fd_table_get_cloexec(const struct kbox_fd_table *t, long fd)
 
 void kbox_fd_table_set_opath(struct kbox_fd_table *t, long fd, int val)
 {
+    KBOX_FD_WRITE_GUARD;
     struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return;
@@ -1131,6 +1326,7 @@ void kbox_fd_table_set_opath(struct kbox_fd_table *t, long fd, int val)
 
 int kbox_fd_table_is_opath(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return 0;
@@ -1139,6 +1335,7 @@ int kbox_fd_table_is_opath(const struct kbox_fd_table *t, long fd)
 
 unsigned kbox_fd_table_count_writeback(const struct kbox_fd_table *t)
 {
+    KBOX_FD_READ_GUARD;
     unsigned n = 0;
     if (!t)
         return 0;
@@ -1195,6 +1392,7 @@ void kbox_fd_table_close_cloexec(struct kbox_fd_table *t,
                                  const struct kbox_sysnrs *s,
                                  pid_t pid)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t)
         return;
     size_t n = 0;
@@ -1207,6 +1405,7 @@ void kbox_fd_table_close_cloexec(struct kbox_fd_table *t,
 
 void kbox_fd_table_set_sup_fd(struct kbox_fd_table *t, long fd, int sup_fd)
 {
+    KBOX_FD_WRITE_GUARD;
     struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return;
@@ -1216,6 +1415,7 @@ void kbox_fd_table_set_sup_fd(struct kbox_fd_table *t, long fd, int sup_fd)
 
 int kbox_fd_table_get_sup_fd(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (e && e->lkl_fd != -1 && e->sup_fd >= 0)
         return e->sup_fd;
@@ -1236,6 +1436,7 @@ int kbox_fd_table_get_sup_fd(const struct kbox_fd_table *t, long fd)
 
 void kbox_fd_table_set_host_fd(struct kbox_fd_table *t, long fd, long host_fd)
 {
+    KBOX_FD_WRITE_GUARD;
     struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return;
@@ -1245,6 +1446,7 @@ void kbox_fd_table_set_host_fd(struct kbox_fd_table *t, long fd, long host_fd)
 
 long kbox_fd_table_get_host_fd(const struct kbox_fd_table *t, long fd)
 {
+    KBOX_FD_READ_GUARD;
     const struct kbox_fd_entry *e = fd_lookup(t, fd);
     if (!e || e->lkl_fd == -1)
         return -1;
@@ -1253,6 +1455,7 @@ long kbox_fd_table_get_host_fd(const struct kbox_fd_table *t, long fd)
 
 long kbox_fd_table_find_by_host_fd(const struct kbox_fd_table *t, long host_fd)
 {
+    KBOX_FD_READ_GUARD;
     if (!t || host_fd < 0)
         return -1;
     for (long i = 0; i < KBOX_LOW_FD_MAX; i++)
@@ -1267,6 +1470,7 @@ long kbox_fd_table_find_by_host_fd(const struct kbox_fd_table *t, long host_fd)
 
 unsigned kbox_fd_table_lkl_ref_count(const struct kbox_fd_table *t, long lkl_fd)
 {
+    KBOX_FD_READ_GUARD;
     if (!t || lkl_fd < 0)
         return 0;
     if ((uint64_t) lkl_fd < KBOX_LKL_FD_REFMAX)
@@ -1284,6 +1488,7 @@ unsigned kbox_fd_table_lkl_ref_count(const struct kbox_fd_table *t, long lkl_fd)
 
 unsigned kbox_fd_table_count(const struct kbox_fd_table *t)
 {
+    KBOX_FD_READ_GUARD;
     unsigned n = 0;
     if (!t)
         return 0;
@@ -1299,6 +1504,7 @@ unsigned kbox_fd_table_count(const struct kbox_fd_table *t)
 
 void kbox_fd_table_destroy(struct kbox_fd_table *t, const struct kbox_sysnrs *s)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!t)
         return;
     size_t n = 0;
@@ -1429,6 +1635,7 @@ int kbox_fd_table_clone(struct kbox_fd_table *dst,
                         pid_t tgid,
                         unsigned *skipped_out)
 {
+    KBOX_FD_WRITE_GUARD;
     if (skipped_out)
         *skipped_out = 0;
     if (!dst || !src)
@@ -1484,6 +1691,7 @@ int kbox_fd_table_clone(struct kbox_fd_table *dst,
 
 pid_t kbox_proc_fd_host_tgid(pid_t pid)
 {
+    KBOX_FD_READ_GUARD;
     char path[64], buf[4096];
     if (pid <= 0)
         return pid;
@@ -1508,6 +1716,7 @@ pid_t kbox_proc_fd_host_tgid(pid_t pid)
 
 pid_t kbox_proc_fd_host_ppid(pid_t pid)
 {
+    KBOX_FD_READ_GUARD;
     char path[64], buf[512];
     if (pid <= 0)
         return 0;
@@ -1716,6 +1925,7 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
                       pid_t root_real,
                       struct kbox_fd_table *root_table)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r)
         return -1;
     memset(r, 0, sizeof(*r));
@@ -1751,12 +1961,14 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
         /* P2 true CLONE_VM child: share the parent's fd table instead of
          * allocating a host-heap copy (the guest musl heap and host glibc
          * malloc both grow the process brk in trap mode). */
-        root->current_owner = root_real;
+        if (root->current_owner != root_real)
+            root->current_owner = root_real;
         return root;
     }
     for (int i = 0; i < 8; i++) {
         if (r->cache_table[i] && r->cache_pid[i] == pid) {
-            r->cache_table[i]->current_owner = r->cache_table[i]->tgid;
+            if (r->cache_table[i]->current_owner != r->cache_table[i]->tgid)
+                r->cache_table[i]->current_owner = r->cache_table[i]->tgid;
             return r->cache_table[i];
         }
     }
@@ -1764,7 +1976,8 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     if (tgid <= 0)
         tgid = pid;
     if (tgid == root_real) {
-        root->current_owner = root_real;
+        if (root->current_owner != root_real)
+            root->current_owner = root_real;
         r->cache_pid[r->cache_next] = pid;
         r->cache_table[r->cache_next] = root;
         r->cache_next = (r->cache_next + 1) % 8;
@@ -1773,7 +1986,8 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     for (int i = 1; i < r->cap; i++) {
         if (r->slots[i].table && r->slots[i].tgid == tgid) {
             struct kbox_fd_table *t = r->slots[i].table;
-            t->current_owner = tgid;
+            if (t->current_owner != tgid)
+                t->current_owner = tgid;
             r->cache_pid[r->cache_next] = pid;
             r->cache_table[r->cache_next] = t;
             r->cache_next = (r->cache_next + 1) % 8;
@@ -1846,6 +2060,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
 
 void kbox_proc_fd_set_preserve_dead(struct kbox_proc_fd_tables *r, int on)
 {
+    KBOX_FD_WRITE_GUARD;
     if (r)
         r->preserve_dead = on ? 1 : 0;
 }
@@ -1861,6 +2076,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
                             pid_t child_pid,
                             const struct kbox_sysnrs *s)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || r->cap <= 0 ||
         parent_tgid <= 0 || child_pid <= 0 || !r->slots[0].table)
         return 0;
@@ -1927,6 +2143,7 @@ int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
                          pid_t tgid,
                          const struct kbox_sysnrs *s)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || tgid <= 0)
         return 0;
     size_t n = 0;
@@ -1960,6 +2177,7 @@ int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
 
 void kbox_proc_fd_fork_watch_destroy(struct kbox_proc_fd_fork_watch *w)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!w)
         return;
     free(w->before);
@@ -1972,6 +2190,7 @@ void kbox_proc_fd_fork_watch_begin(struct kbox_proc_fd_tables *r,
                                    pid_t tgid,
                                    struct kbox_proc_fd_fork_watch *w)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!w)
         return;
     memset(w, 0, sizeof(*w));
@@ -2002,6 +2221,7 @@ int kbox_proc_fd_fork_watch_wait_cb(struct kbox_proc_fd_tables *r,
                                     kbox_proc_fd_new_child_fn cb,
                                     void *opaque)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !w || !w->active)
         return 0;
     struct timespec start, now;
@@ -2049,6 +2269,7 @@ int kbox_proc_fd_fork_watch_wait(struct kbox_proc_fd_tables *r,
                                  const struct kbox_sysnrs *s,
                                  int timeout_ms)
 {
+    KBOX_FD_WRITE_GUARD;
     return kbox_proc_fd_fork_watch_wait_cb(r, w, s, timeout_ms, NULL, NULL);
 }
 
@@ -2056,6 +2277,7 @@ void kbox_proc_fd_resolve_paths(struct kbox_proc_fd_tables *r,
                                 kbox_path_resolve_fn fn,
                                 void *opaque)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || !fn ||
         !kbox_fd_path_enabled())
         return;
@@ -2091,6 +2313,7 @@ void kbox_proc_fd_resolve_paths(struct kbox_proc_fd_tables *r,
 void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
                               const struct kbox_sysnrs *s)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized)
         return;
     for (int i = r->cap - 1; i >= 0; i--) {

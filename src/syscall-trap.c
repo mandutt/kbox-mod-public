@@ -68,6 +68,37 @@
  * own BSS, outside the guest ELF load windows and stacks, and survives
  * userspace exec without reinstalling the SIGSYS handler/runtime. */
 static struct kbox_trap_thread_state trap_threads[KBOX_TRAP_MAX_THREADS];
+static struct kbox_supervisor_ctx trap_thread_ctxs[KBOX_TRAP_MAX_THREADS];
+
+static void trap_thread_ctx_setup(struct kbox_trap_thread_state *th,
+                                  struct kbox_syscall_trap_runtime *runtime)
+{
+    struct kbox_supervisor_ctx *c;
+
+    if (!th || !runtime || !runtime->ctx || th->slot_index < 0 ||
+        th->slot_index >= KBOX_TRAP_MAX_THREADS) {
+        if (th)
+            th->wctx = NULL;
+        return;
+    }
+    c = &trap_thread_ctxs[th->slot_index];
+    *c = *runtime->ctx;
+    /* In-process guest threads share one process fd registry.  Keep
+     * proc_fd initialized so /proc/self/fd listings resolve to the shared
+     * root table; per-thread cache fields remain private copies. */
+    c->fd_table = runtime->ctx->fd_table;
+    c->pending_accepts_active = 0;
+    c->pending_polls_active = 0;
+    c->pending_polls_timed = 0;
+    c->pending_recvmsgs_active = 0;
+    c->pending_reads_active = 0;
+    c->pending_writes_active = 0;
+    c->pending_iovs_active = 0;
+    c->lkl_fs_dirty = 0;
+    c->no_read_shadow = 1;
+    th->wctx = c;
+}
+
 #define KBOX_TRAP_ALT_STACK_SIZE (512UL * 1024UL)
 static void *trap_alt_stacks_mem;
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th);
@@ -91,12 +122,28 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define g_vfork_ack_r (kbox_state_slot_get()->vfork_ack_r)
 #define g_vfork_softdirty (kbox_state_slot_get()->vfork_softdirty)
 volatile int kbox_dispatch_alt_required;
+static int trap_inproc_mt_enabled;
 void *kbox_dispatch_alt_stack_top_v;
 
 #define KBOX_THREAD_TRAMP_SLOTS KBOX_TRAP_MAX_THREADS
 #define KBOX_THREAD_TRAMP_STRIDE 32
 static unsigned char *trap_thread_tramp_page;
 static struct kbox_trap_thread_state *trap_thread_from_override_or_tid(void);
+static __thread struct kbox_trap_thread_state *tls_bound_thread;
+static volatile int trap_thread_bind_lock;
+static void trap_bind_lock(void)
+{
+    while (__atomic_exchange_n(&trap_thread_bind_lock, 1, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__)
+        __asm__ volatile("pause");
+#endif
+    }
+}
+static void trap_bind_unlock(void)
+{
+    __atomic_store_n(&trap_thread_bind_lock, 0, __ATOMIC_RELEASE);
+}
+
 
 static void trap_thread_tramp_init(void)
 {
@@ -188,7 +235,7 @@ void kbox_syscall_trap_child_reset(void)
             kbox_state_slot_set_current(child_slot);
     }
     struct kbox_trap_thread_state *cur =
-        __atomic_load_n(&current_dispatch_thread, __ATOMIC_ACQUIRE);
+        current_dispatch_thread;
     struct kbox_syscall_trap_runtime *rt = cur ? cur->runtime : NULL;
 
     if (!cur && rt)
@@ -207,6 +254,7 @@ void kbox_syscall_trap_child_reset(void)
         for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
             __atomic_store_n(&trap_threads[i].tid, 0, __ATOMIC_RELEASE);
             trap_threads[i].runtime = NULL;
+            trap_threads[i].wctx = NULL;
             trap_threads[i].guest_altstack_valid = 0;
             trap_threads[i].guest_altstack_on_stack = 0;
             trap_threads[i].pending_self_sig = 0;
@@ -250,6 +298,8 @@ void kbox_syscall_trap_child_reset(void)
 __attribute__((no_stack_protector))
 void kbox_trap_dispatch_gate_enter(void)
 {
+    if (trap_inproc_mt_enabled)
+        return;
     if (!__atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE))
         return;
     pid_t tid = trap_raw_gettid();
@@ -289,6 +339,8 @@ void kbox_trap_dispatch_gate_enter(void)
 __attribute__((no_stack_protector))
 void kbox_trap_dispatch_gate_leave(void)
 {
+    if (trap_inproc_mt_enabled)
+        return;
     if (!__atomic_load_n(&kt_trap_stranded_threads, __ATOMIC_ACQUIRE))
         return;
     pid_t tid = trap_raw_gettid();
@@ -365,22 +417,40 @@ static struct kbox_trap_thread_state *trap_thread_lookup_host_fs(uint64_t fs)
 
 static struct kbox_trap_thread_state *trap_thread_from_override_or_tid(void)
 {
-    struct kbox_trap_thread_state *th =
-        __atomic_load_n(&current_dispatch_thread, __ATOMIC_ACQUIRE);
+    struct kbox_trap_thread_state *th;
+
+    /* Resolve by host tid first: multiple in-process guest threads dispatch
+     * concurrently, so a process-global "current thread" pointer would cross
+     * threads.  Keep the global only as a legacy fallback for bootstrapping. */
+    th = trap_thread_lookup_tid(trap_raw_gettid());
     if (th)
         return th;
-    return trap_thread_lookup_tid(trap_raw_gettid());
+    return current_dispatch_thread;
+}
+
+/* Rewrite dispatch runs with kbox's host FS/TLS base, so the bound thread
+ * slot can be cached in host TLS.  Trap/signal paths must keep the gettid
+ * lookup because real guest signals may run with the guest FS base. */
+struct kbox_trap_thread_state *kbox_syscall_trap_thread_current_rewrite(void)
+{
+    if (tls_bound_thread)
+        return tls_bound_thread;
+    return trap_thread_from_override_or_tid();
 }
 
 static struct kbox_trap_thread_state *trap_dispatch_override_push(
     struct kbox_trap_thread_state *th)
 {
-    return __atomic_exchange_n(&current_dispatch_thread, th, __ATOMIC_ACQ_REL);
+    struct kbox_trap_thread_state *prev = current_dispatch_thread;
+
+    if (th)
+        current_dispatch_thread = th;
+    return prev;
 }
 
 static void trap_dispatch_override_pop(struct kbox_trap_thread_state *prev)
 {
-    __atomic_store_n(&current_dispatch_thread, prev, __ATOMIC_RELEASE);
+    current_dispatch_thread = prev;
 }
 
 int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
@@ -390,17 +460,25 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
 
     if (!runtime || tid <= 0)
         return -1;
+    trap_bind_lock();
     for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
         pid_t cur = __atomic_load_n(&trap_threads[i].tid, __ATOMIC_ACQUIRE);
         if (cur == tid) {
             /* Re-bind of the same runtime/thread is idempotent. */
-            return trap_threads[i].runtime == runtime ? 0 : -1;
+            trap_bind_unlock();
+            if (trap_threads[i].runtime == runtime) {
+                tls_bound_thread = &trap_threads[i];
+                return 0;
+            }
+            return -1;
         }
         if (cur == 0 && !slot)
             slot = &trap_threads[i];
     }
-    if (!slot)
+    if (!slot) {
+        trap_bind_unlock();
         return -1;
+    }
     slot->runtime = runtime;
     slot->host_fs_base = 0;
     slot->guest_fs_base = 0;
@@ -416,6 +494,9 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
     slot->guest_altstack.ss_flags = SS_DISABLE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     runtime->thread_state = slot;
+    trap_thread_ctx_setup(slot, runtime);
+    tls_bound_thread = slot;
+    trap_bind_unlock();
     return 0;
 }
 
@@ -428,15 +509,24 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
 
     if (!runtime || !runtime->ctx || tid <= 0)
         return -1;
+    trap_bind_lock();
     for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
         pid_t cur = __atomic_load_n(&trap_threads[i].tid, __ATOMIC_ACQUIRE);
-        if (cur == tid)
-            return trap_threads[i].runtime == runtime ? 0 : -1;
+        if (cur == tid) {
+            trap_bind_unlock();
+            if (trap_threads[i].runtime == runtime) {
+                tls_bound_thread = &trap_threads[i];
+                return 0;
+            }
+            return -1;
+        }
         if (cur == 0 && !slot)
             slot = &trap_threads[i];
     }
-    if (!slot)
+    if (!slot) {
+        trap_bind_unlock();
         return -1;
+    }
     /* Use the runtime's original guest thread host FS/TLS base; dispatch is
      * serialized by the gate so sharing kbox's host TLS is safe. */
     host_fs = runtime->thread_state ? runtime->thread_state->host_fs_base : 0;
@@ -463,7 +553,79 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     if (!runtime->thread_state)
         runtime->thread_state = slot;
+    trap_thread_ctx_setup(slot, runtime);
+    tls_bound_thread = slot;
+    trap_bind_unlock();
     return 0;
+}
+
+int kbox_syscall_trap_thread_bind_host(struct kbox_syscall_trap_runtime *runtime,
+                                       uint64_t guest_fs, uint64_t host_fs,
+                                       void *clear_child_tid)
+{
+    pid_t tid = trap_raw_gettid();
+    struct kbox_trap_thread_state *slot = NULL;
+
+    if (!runtime || !runtime->ctx || tid <= 0)
+        return -1;
+    trap_bind_lock();
+    for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
+        pid_t cur = __atomic_load_n(&trap_threads[i].tid, __ATOMIC_ACQUIRE);
+        if (cur == tid) {
+            trap_bind_unlock();
+            if (trap_threads[i].runtime == runtime) {
+                tls_bound_thread = &trap_threads[i];
+                return 0;
+            }
+            return -1;
+        }
+        if (cur == 0 && !slot)
+            slot = &trap_threads[i];
+    }
+    if (!slot) {
+        trap_bind_unlock();
+        return -1;
+    }
+    slot->runtime = runtime;
+    slot->host_fs_base = host_fs;
+    slot->guest_fs_base = guest_fs;
+    slot->slot_index = (int) (slot - trap_threads);
+    slot->clear_child_tid = clear_child_tid;
+    if (runtime->thread_state) {
+        slot->guest_altstack = runtime->thread_state->guest_altstack;
+        slot->guest_altstack_valid = runtime->thread_state->guest_altstack_valid;
+    } else {
+        memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
+        slot->guest_altstack.ss_flags = SS_DISABLE;
+        slot->guest_altstack_valid = 0;
+    }
+    slot->guest_altstack_on_stack = 0;
+    slot->pending_self_sig = 0;
+    slot->pending_self_kind = 0;
+    slot->pending_self_tgid = 0;
+    slot->pending_self_tid = 0;
+    slot->pending_sigmask_apply = 0;
+    __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
+    trap_thread_ctx_setup(slot, runtime);
+    tls_bound_thread = slot;
+    trap_bind_unlock();
+    return 0;
+}
+
+void kbox_syscall_trap_thread_exit_cleanup(pid_t tid)
+{
+    struct kbox_trap_thread_state *th;
+    void *ctid;
+
+    if (tid <= 0)
+        return;
+    th = trap_thread_lookup_tid(tid);
+    if (!th || !th->clear_child_tid)
+        return;
+    ctid = th->clear_child_tid;
+    th->clear_child_tid = NULL;
+    *(volatile int *) ctid = 0;
+    (void) trap_raw_futex((volatile int *) ctid, 1, 1);
 }
 
 void kbox_syscall_trap_thread_unbind(pid_t tid)
@@ -475,14 +637,16 @@ void kbox_syscall_trap_thread_unbind(pid_t tid)
             struct kbox_syscall_trap_runtime *rt = trap_threads[i].runtime;
             if (rt && rt->thread_state == &trap_threads[i])
                 rt->thread_state = NULL;
-            if (__atomic_load_n(&current_dispatch_thread, __ATOMIC_ACQUIRE) ==
-                &trap_threads[i])
-                __atomic_store_n(&current_dispatch_thread, NULL,
-                                 __ATOMIC_RELEASE);
+            if (current_dispatch_thread == &trap_threads[i])
+                current_dispatch_thread = NULL;
+            if (tls_bound_thread == &trap_threads[i])
+                tls_bound_thread = NULL;
             __atomic_store_n(&trap_threads[i].tid, 0, __ATOMIC_RELEASE);
             trap_threads[i].runtime = NULL;
             trap_threads[i].host_fs_base = 0;
             trap_threads[i].guest_fs_base = 0;
+            trap_threads[i].clear_child_tid = NULL;
+            trap_threads[i].wctx = NULL;
             return;
         }
     }
@@ -609,6 +773,18 @@ static void write_host_fs_base(uint64_t val)
     kbox_syscall_trap_host_arch_prctl_set_fs(val);
 }
 
+uint64_t kbox_syscall_trap_read_fs_base(void)
+{
+    return read_host_fs_base();
+}
+
+__attribute__((no_stack_protector))
+void kbox_syscall_trap_write_fs_base(uint64_t fs)
+{
+    write_host_fs_base(fs);
+}
+
+
 /* Rewrite entries (x86_64) run C dispatch on the guest thread without a
  * SIGSYS frame.  Swap to kbox's host FS base before dispatch and restore the
  * (possibly arch_prctl(SET_FS)-updated) guest base afterwards.  no stack
@@ -635,14 +811,18 @@ uint64_t kbox_rewrite_fs_enter(void)
         }
     }
     if (th && th->runtime && th->host_fs_base) {
+        uint64_t alt_top;
+
+        if (!th->alt_stack_top)
+            kbox_syscall_trap_thread_setup_altstack(th);
+        alt_top = (uint64_t) (uintptr_t) th->alt_stack_top;
         kbox_trap_dispatch_gate_enter();
-        if (th->alt_stack_top)
-            kbox_dispatch_alt_stack_top_v = th->alt_stack_top;
         th->guest_fs_base = guest;
         write_host_fs_base(th->host_fs_base);
         (void) trap_dispatch_override_push(th);
+        return alt_top;
     }
-    return guest;
+    return 0;
 }
 
 __attribute__((no_stack_protector))
@@ -1333,12 +1513,21 @@ static int direct_trap_execute(struct kbox_syscall_trap_runtime *runtime,
                                const struct kbox_syscall_request *req,
                                struct kbox_dispatch *out)
 {
+    struct kbox_supervisor_ctx *dctx;
+
     if (!runtime || !runtime->ctx || !req || !out)
         return -1;
+    dctx = runtime->ctx;
+    {
+        struct kbox_trap_thread_state *th =
+            trap_thread_from_override_or_tid();
+        if (th && th->wctx)
+            dctx = (struct kbox_supervisor_ctx *) th->wctx;
+    }
 
     /* Fast-path: handle LKL-free syscalls directly on the guest thread. */
-    if (runtime->ctx->host_nrs &&
-        kbox_dispatch_try_local_fast_path(runtime->ctx->host_nrs, req->nr, out))
+    if (dctx->host_nrs &&
+        kbox_dispatch_try_local_fast_path(dctx->host_nrs, req->nr, out))
         return 0;
 
     if (kbox_syscall_trap_service_running(runtime)) {
@@ -1349,7 +1538,9 @@ static int direct_trap_execute(struct kbox_syscall_trap_runtime *runtime,
         return kbox_syscall_trap_runtime_take_dispatch(runtime, out);
     }
 
-    *out = kbox_dispatch_request(runtime->ctx, req);
+    *out = kbox_dispatch_request(dctx, req);
+    if (dctx->lkl_fs_dirty)
+        runtime->ctx->lkl_fs_dirty = 1;
     return 0;
 }
 
@@ -3618,6 +3809,10 @@ __attribute__((weak)) void kbox_lkl_shared_retire_host_task(void)
 {
 }
 
+__attribute__((weak)) void kbox_lkl_retire_current_host_task(void)
+{
+}
+
 __attribute__((weak)) void kbox_lkl_shared_release_stack(void)
 {
 }
@@ -4839,6 +5034,9 @@ int kbox_syscall_trap_runtime_install(struct kbox_syscall_trap_runtime *runtime,
 
     sqpoll = runtime->sqpoll;
     no_service = runtime->no_service;
+    trap_inproc_mt_enabled =
+        (runtime->inproc_mt || getenv("KBOX_INPROC_MT") != NULL) &&
+        getenv("KBOX_INPROC_SERIAL") == NULL;
     if (kbox_syscall_trap_runtime_init(runtime, ctx, NULL) < 0)
         return -1;
     __atomic_store_n(&active_trap_runtime_global, runtime, __ATOMIC_RELEASE);

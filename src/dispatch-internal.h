@@ -34,7 +34,7 @@
 /* Shared scratch buffer for I/O dispatch. The dispatcher is single-threaded and
  * non-reentrant: only one syscall is dispatched at a time.
  */
-extern uint8_t dispatch_scratch[KBOX_IO_CHUNK_LEN];
+extern __thread uint8_t dispatch_scratch[KBOX_IO_CHUNK_LEN];
 
 /* Argument extraction helpers. */
 

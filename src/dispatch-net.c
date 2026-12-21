@@ -38,10 +38,14 @@ struct kbox_unix_slot {
     long lkl_fd;
     pid_t owner_vpid;
     pid_t peer_vpid;
+    pid_t peer_real; /* connect-time real pid when vpid was not assigned yet */
     unsigned char path[KBOX_UNIX_PATH_MAX];
     unsigned int pathlen;
     pid_t pending[KBOX_UNIX_PENDING_MAX];
     unsigned int pending_n;
+    uint64_t sock_dev;
+    uint64_t sock_ino;
+    int has_inode;
 };
 
 static struct kbox_unix_slot g_unix_slots[KBOX_UNIX_SLOT_MAX];
@@ -201,7 +205,8 @@ static void unix_slot_bind(long lkl_fd,
 static void unix_slot_connect(long client_lkl,
                               const unsigned char *path,
                               unsigned int pathlen,
-                              pid_t client_vpid)
+                              pid_t client_vpid,
+                              pid_t client_real)
 {
     struct kbox_unix_slot *listener = NULL;
     struct kbox_unix_slot *client;
@@ -227,14 +232,55 @@ static void unix_slot_connect(long client_lkl,
         if (listener == client)
             listener = NULL;
     }
+    if (kbox_net_debug_enabled())
+        fprintf(stderr, "NETDBG unix_connect lkl=%ld vpid=%d real=%d path=%.*s listener=%d pending_before=%u\n",
+                client_lkl, (int) client_vpid, (int) client_real,
+                (int) pathlen, (const char *) path,
+                listener != NULL, listener ? listener->pending_n : 0);
     if (listener) {
+        pid_t token = client_vpid > 0
+                          ? client_vpid
+                          : (client_real > 0 ? -client_real : 0);
         client->peer_vpid = listener->owner_vpid;
-        if (listener->pending_n < KBOX_UNIX_PENDING_MAX) {
-            listener->pending[listener->pending_n++] = client_vpid;
-        } else {
-            for (unsigned int i = 1; i < listener->pending_n; i++)
-                listener->pending[i - 1] = listener->pending[i];
-            listener->pending[listener->pending_n - 1] = client_vpid;
+        if (token > 0 || token < 0) {
+            if (listener->pending_n < KBOX_UNIX_PENDING_MAX) {
+                listener->pending[listener->pending_n++] = token;
+            } else {
+                for (unsigned int i = 1; i < listener->pending_n; i++)
+                    listener->pending[i - 1] = listener->pending[i];
+                listener->pending[listener->pending_n - 1] = token;
+            }
+        }
+    }
+}
+
+static void unix_slot_connect_abort(long client_lkl,
+                                    const unsigned char *path,
+                                    unsigned int pathlen,
+                                    pid_t client_vpid,
+                                    pid_t client_real)
+{
+    struct kbox_unix_slot *s = unix_slot_for_fd(client_lkl, 0);
+    pid_t token = client_vpid > 0
+                      ? client_vpid
+                      : (client_real > 0 ? -client_real : 0);
+
+    if (s)
+        unix_slot_clear(s);
+    if (pathlen == 0 || token == 0)
+        return;
+    for (int i = 0; i < KBOX_UNIX_SLOT_MAX; i++) {
+        struct kbox_unix_slot *listener = &g_unix_slots[i];
+        if (!listener->used || listener->pathlen != pathlen ||
+            memcmp(listener->path, path, pathlen) != 0)
+            continue;
+        for (unsigned int j = listener->pending_n; j > 0; j--) {
+            if (listener->pending[j - 1] == token) {
+                for (unsigned int k = j; k < listener->pending_n; k++)
+                    listener->pending[k - 1] = listener->pending[k];
+                listener->pending_n--;
+                return;
+            }
         }
     }
 }
@@ -246,12 +292,21 @@ static void unix_slot_accept(long listener_lkl,
     struct kbox_unix_slot *listener = unix_slot_for_fd(listener_lkl, 0);
     struct kbox_unix_slot *accepted;
     pid_t peer = 0;
+    pid_t peer_real = 0;
 
+    if (kbox_net_debug_enabled())
+        fprintf(stderr, "NETDBG unix_accept listener=%ld new=%ld slot=%d pending=%u server=%d\n",
+                listener_lkl, new_lkl, listener != NULL,
+                listener ? listener->pending_n : 0, (int) server_vpid);
     if (listener && listener->pending_n > 0) {
         peer = listener->pending[0];
         for (unsigned int i = 1; i < listener->pending_n; i++)
             listener->pending[i - 1] = listener->pending[i];
         listener->pending_n--;
+        if (peer < 0) {
+            peer_real = -peer;
+            peer = 0;
+        }
     }
     accepted = unix_slot_for_fd(new_lkl, 1);
     if (!accepted)
@@ -261,6 +316,7 @@ static void unix_slot_accept(long listener_lkl,
     accepted->lkl_fd = new_lkl;
     accepted->owner_vpid = server_vpid;
     accepted->peer_vpid = peer;
+    accepted->peer_real = peer_real;
 }
 
 static pid_t unix_slot_peer(long lkl_fd)
@@ -269,10 +325,74 @@ static pid_t unix_slot_peer(long lkl_fd)
     return s ? s->peer_vpid : 0;
 }
 
+static pid_t unix_slot_peer_real(long lkl_fd)
+{
+    struct kbox_unix_slot *s = unix_slot_for_fd(lkl_fd, 0);
+    return s ? s->peer_real : 0;
+}
+
+/* SCM_RIGHTS duplicates an LKL socket into a new LKL fd.  The new fd has no
+ * slot of its own, so recover the accepted socket's peer by socket inode
+ * identity (dup'ed file descriptions share the sockfs inode). */
+static void unix_slot_record_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
+{
+    struct kbox_lkl_stat st;
+    struct kbox_unix_slot *s;
+
+    if (!ctx || !ctx->sysnrs || lkl_fd < 0)
+        return;
+    if (kbox_lkl_fstat(ctx->sysnrs, lkl_fd, &st) != 0)
+        return;
+    if ((st.st_mode & 0170000) != 0140000)
+        return;
+    s = unix_slot_for_fd(lkl_fd, 0);
+    if (!s)
+        return;
+    s->sock_dev = st.st_dev;
+    s->sock_ino = st.st_ino;
+    s->has_inode = 1;
+}
+
+static pid_t unix_slot_peer_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
+{
+    struct kbox_lkl_stat st;
+    uint64_t dev, ino;
+
+    if (!ctx || !ctx->sysnrs || lkl_fd < 0)
+        return 0;
+    if (kbox_lkl_fstat(ctx->sysnrs, lkl_fd, &st) != 0)
+        return 0;
+    if ((st.st_mode & 0170000) != 0140000)
+        return 0;
+    dev = st.st_dev;
+    ino = st.st_ino;
+    for (int i = 0; i < KBOX_UNIX_SLOT_MAX; i++) {
+        struct kbox_unix_slot *s = &g_unix_slots[i];
+        if (s->used && s->has_inode && s->sock_dev == dev &&
+            s->sock_ino == ino && s->peer_vpid > 0)
+            return s->peer_vpid;
+    }
+    return 0;
+}
+
 static pid_t unix_req_vpid(const struct kbox_supervisor_ctx *ctx,
                            const struct kbox_syscall_request *req)
 {
     pid_t real = kbox_syscall_request_pid(req);
+    pid_t vpid;
+
+    if (!ctx || real <= 0)
+        return 0;
+    if (real == ctx->child_pid)
+        return 1;
+    vpid = kbox_vpid_vpid_for_real(&ctx->vpid, real);
+    return vpid > 0 ? vpid : 0;
+}
+
+/* Resolve a recorded real peer pid against the current vpid table. */
+static pid_t unix_real_to_vpid(const struct kbox_supervisor_ctx *ctx,
+                               pid_t real)
+{
     pid_t vpid;
 
     if (!ctx || real <= 0)
@@ -538,7 +658,8 @@ static struct kbox_dispatch forward_accept_common(
     if (!ready) {
         long fl = kbox_lkl_fcntl(ctx->sysnrs, lkl_fd, 3 /* F_GETFL */, 0);
         int nonblock = (fl >= 0 && ((unsigned long) fl & 04000 /* O_NONBLOCK */));
-        if (allow_defer && !nonblock) {
+        if (allow_defer && !nonblock &&
+            req->source == KBOX_SYSCALL_SOURCE_SECCOMP) {
             for (int pi = 0; pi < KBOX_PENDING_MAX; pi++) {
                 struct kbox_pending_request *pe = &ctx->pending_accepts[pi];
                 if (kbox_pending_begin(pe, req, 0, 0) == 0) {
@@ -552,6 +673,10 @@ static struct kbox_dispatch forward_accept_common(
                 }
             }
         }
+        if (nonblock)
+            return kbox_dispatch_errno(EAGAIN);
+        /* rewrite/trap dispatch inline and cannot complete a deferred accept;
+         * do not return 0 (which would look like fd 0) for a pending socket. */
         return kbox_dispatch_errno(EAGAIN);
     }
 
@@ -578,6 +703,7 @@ static struct kbox_dispatch forward_accept_common(
         return kbox_dispatch_from_lkl(ret);
     long new_lkl = ret;
     unix_slot_accept(lkl_fd, new_lkl, unix_req_vpid(ctx, req));
+    unix_slot_record_inode(ctx, new_lkl);
 
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0) {
@@ -585,6 +711,12 @@ static struct kbox_dispatch forward_accept_common(
         return kbox_dispatch_errno(errno);
     }
     unix_inode_peer_record(sp[1], unix_slot_peer(new_lkl));
+    if (unix_slot_peer(new_lkl) <= 0) {
+        pid_t pr = unix_slot_peer_real(new_lkl);
+        pid_t pv = unix_real_to_vpid(ctx, pr);
+        if (pv > 0)
+            unix_inode_peer_record(sp[1], pv);
+    }
     fcntl(sp[0], F_SETFL, O_NONBLOCK);
     if (flags & SOCK_NONBLOCK)
         fcntl(sp[1], F_SETFL, O_NONBLOCK);
@@ -716,13 +848,25 @@ struct kbox_dispatch forward_connect(const struct kbox_syscall_request *req,
     if (rrc < 0)
         return kbox_dispatch_errno(-rrc);
 
+    unsigned char upath[KBOX_UNIX_PATH_MAX];
+    unsigned int uplen = 0;
+    int is_unix = unix_addr_path(buf, len, upath, &uplen);
+    pid_t client_vpid = unix_req_vpid(ctx, req);
+    pid_t client_real = kbox_syscall_request_pid(req);
+
+    /* Record the pending AF_UNIX peer BEFORE entering LKL connect: a
+     * deferred accept completion can observe the queued connection while
+     * lkl_connect() is still returning and would otherwise pop no pending
+     * peer (SO_PEERCRED then falls back to the server's own vpid).  A fresh
+     * child may not have a vpid yet; record its real pid as a negative token
+     * and resolve it lazily when SO_PEERCRED is queried. */
+    if (is_unix)
+        unix_slot_connect(lkl_fd, upath, uplen, client_vpid, client_real);
+
     long ret = kbox_lkl_connect(ctx->sysnrs, lkl_fd, buf, (long) len);
-    if (ret == 0 || ret == -EINPROGRESS) {
-        unsigned char upath[KBOX_UNIX_PATH_MAX];
-        unsigned int uplen = 0;
-        if (unix_addr_path(buf, len, upath, &uplen))
-            unix_slot_connect(lkl_fd, upath, uplen, unix_req_vpid(ctx, req));
-    }
+    if (ret != 0 && ret != -EINPROGRESS && is_unix)
+        unix_slot_connect_abort(lkl_fd, upath, uplen, client_vpid,
+                                client_real);
 
     if (kbox_net_debug_enabled())
         fprintf(stderr, "NETDBG connect lkl=%ld ret=%ld\n", lkl_fd,
@@ -935,14 +1079,30 @@ struct kbox_dispatch forward_getsockopt(const struct kbox_syscall_request *req,
 
     long ret = kbox_lkl_getsockopt(ctx->sysnrs, lkl_fd, level, optname, optval,
                                    &out_len);
-    if (ret < 0)
+    if (ret < 0) {
+        if (is_peercred && (ret == -ENOTSOCK || ret == -EBADF))
+            return kbox_forward_host_peercred(req, ctx, fd);
         return kbox_dispatch_from_lkl(ret);
+    }
 
     if (is_peercred) {
         if (optlen < sizeof(struct kbox_peercred) ||
             out_len < sizeof(struct kbox_peercred))
             return kbox_dispatch_errno(EINVAL);
         pid_t known_peer = unix_slot_peer(lkl_fd);
+        if (known_peer <= 0)
+            known_peer = unix_slot_peer_inode(ctx, lkl_fd);
+        if (known_peer <= 0) {
+            pid_t pr = unix_slot_peer_real(lkl_fd);
+            if (pr > 0)
+                known_peer = unix_real_to_vpid(ctx, pr);
+        }
+        if (kbox_net_debug_enabled())
+            fprintf(stderr, "NETDBG peercred lkl=%ld known=%d raw=", lkl_fd,
+                    (int) known_peer);
+        if (kbox_net_debug_enabled())
+            fprintf(stderr, "pid=%d reqpid=%d\n",
+                    (int) ((struct kbox_peercred *) optval)->pid, (int) pid);
         kbox_peercred_virtualize(ctx, req,
                                  (struct kbox_peercred *) optval,
                                  known_peer);

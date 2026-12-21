@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include "kbox/elf.h"
 
@@ -54,6 +56,15 @@ __attribute__((weak)) void kbox_shadow_cleanup_hostfiles(void) {}
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef CLONE_SETTLS
+#define CLONE_SETTLS 0x00080000
+#endif
+#ifndef CLONE_CHILD_SETTID
+#define CLONE_CHILD_SETTID 0x01000000
+#endif
+#ifndef CLONE_CHILD_CLEARTID
+#define CLONE_CHILD_CLEARTID 0x00200000
 #endif
 
 struct analyze_ctx {
@@ -238,11 +249,13 @@ __asm__(
     "  push %r12\n"
     "  push %r13\n"
     "  push %r14\n"
+    "  push %r15\n"
     "  mov %rdi, %r12\n"
     "  mov %rsi, %r13\n"
     "  mov %rdx, %r14\n"
+    "  mov %rcx, %r15\n"
     "  mov %rsp, %rbx\n"
-    "  mov kbox_dispatch_alt_stack_top_v(%rip), %rsp\n"
+    "  mov %r15, %rsp\n"
     "  test %rsp, %rsp\n"
     "  jz .Lkbox_rewrite_alt_no_stack\n"
     "  and $-16, %rsp\n"
@@ -251,6 +264,7 @@ __asm__(
     "  mov %r14, %rdx\n"
     "  call kbox_syscall_rewrite_x86_64_dispatch\n"
     "  mov %rbx, %rsp\n"
+    "  pop %r15\n"
     "  pop %r14\n"
     "  pop %r13\n"
     "  pop %r12\n"
@@ -262,6 +276,7 @@ __asm__(
     "  mov %r13, %rsi\n"
     "  mov %r14, %rdx\n"
     "  mov %rbx, %rsp\n"
+    "  pop %r15\n"
     "  pop %r14\n"
     "  pop %r13\n"
     "  pop %r12\n"
@@ -284,6 +299,7 @@ __asm__(
     "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "mov (%rsp), %r11\n"
     "sub $360, %rsp\n"
+    "movq $1, 0(%rsp)\n"
     "mov %rdi, 8(%rsp)\n"
     "mov %rsi, 16(%rsp)\n"
     "mov %rdx, 24(%rsp)\n"
@@ -311,6 +327,7 @@ __asm__(
     "movups %xmm14, 312(%rsp)\n"
     "movups %xmm15, 328(%rsp)\n"
     "call kbox_rewrite_fs_enter\n"
+    "mov %rax, %rcx\n"
     "mov 56(%rsp), %rdi\n"
     "mov 64(%rsp), %rsi\n"
     "lea 8(%rsp), %rdx\n"
@@ -397,6 +414,7 @@ __asm__(
     "mov %r14, kbox_rewrite_guest_r14(%rip)\n"
     "mov %r15, kbox_rewrite_guest_r15(%rip)\n"
     "sub $360, %rsp\n"
+    "movq $2, 0(%rsp)\n"
     "mov %rdi, 8(%rsp)\n"
     "mov %rsi, 16(%rsp)\n"
     "mov %rdx, 24(%rsp)\n"
@@ -423,6 +441,7 @@ __asm__(
     "movups %xmm14, 312(%rsp)\n"
     "movups %xmm15, 328(%rsp)\n"
     "call kbox_rewrite_fs_enter\n"
+    "mov %rax, %rcx\n"
     "mov 56(%rsp), %rdi\n"
     "mov 64(%rsp), %rsi\n"
     "lea 8(%rsp), %rdx\n"
@@ -481,6 +500,7 @@ __asm__(
     "lea -0x200(%rsp), %rsp\n"
     "and $-16, %rsp\n"
     "sub $384, %rsp\n"
+    "movq $3, 0(%rsp)\n"
     "mov %rdi, 8(%rsp)\n"
     "mov %rsi, 16(%rsp)\n"
     "mov %rdx, 24(%rsp)\n"
@@ -509,6 +529,7 @@ __asm__(
     "movups %xmm14, 312(%rsp)\n"
     "movups %xmm15, 328(%rsp)\n"
     "call kbox_rewrite_fs_enter\n"
+    "mov %rax, %rcx\n"
     "mov 56(%rsp), %rdi\n"
     "mov 64(%rsp), %rsi\n"
     "lea 8(%rsp), %rdx\n"
@@ -601,6 +622,7 @@ __asm__(
     "lea -0x200(%rsp), %rsp\n"
     "and $-16, %rsp\n"
     "sub $384, %rsp\n"
+    "movq $4, 0(%rsp)\n"
     "mov %rdi, 8(%rsp)\n"
     "mov %rsi, 16(%rsp)\n"
     "mov %rdx, 24(%rsp)\n"
@@ -629,6 +651,7 @@ __asm__(
     "movups %xmm14, 312(%rsp)\n"
     "movups %xmm15, 328(%rsp)\n"
     "call kbox_rewrite_fs_enter\n"
+    "mov %rax, %rcx\n"
     "mov 56(%rsp), %r11\n"
     "mov 0(%r11), %rdi\n"
     "mov 64(%rsp), %rsi\n"
@@ -3951,6 +3974,197 @@ static int encode_aarch64_b_to_veneer(uint64_t site_vaddr,
     return 0;
 }
 
+#if defined(__x86_64__)
+struct kbox_rewrite_new_thread {
+    uint64_t rip;
+    uint64_t rsp;
+    uint64_t rax;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+    uint64_t rdi;
+    uint64_t rsi;
+    uint64_t rdx;
+    uint64_t r10;
+    uint64_t r8;
+    uint64_t r9;
+    uint8_t xmm[256];
+    uint64_t guest_fs;
+    uint64_t host_fs;
+    volatile int ready;
+    volatile int go;
+    pid_t tid;
+    int pad;
+    void *ctid_ptr;
+    void *runtime;
+};
+
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, rsp) == 8, "rsp");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, rax) == 16, "rax");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, rbx) == 24, "rbx");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, rbp) == 32, "rbp");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, r12) == 40, "r12");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, r15) == 64, "r15");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, rdi) == 72, "rdi");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, r9) == 112, "r9");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, xmm) == 120, "xmm");
+_Static_assert(offsetof(struct kbox_rewrite_new_thread, guest_fs) == 376, "guest_fs");
+
+extern void kbox_rewrite_new_thread_jump(struct kbox_rewrite_new_thread *t)
+    __attribute__((noreturn));
+
+__asm__(
+    ".text\n"
+    ".globl kbox_rewrite_new_thread_jump\n"
+    ".type kbox_rewrite_new_thread_jump,@function\n"
+    "kbox_rewrite_new_thread_jump:\n"
+    "  mov %rdi, %r11\n"
+    "  movups 120(%r11), %xmm0\n"
+    "  movups 136(%r11), %xmm1\n"
+    "  movups 152(%r11), %xmm2\n"
+    "  movups 168(%r11), %xmm3\n"
+    "  movups 184(%r11), %xmm4\n"
+    "  movups 200(%r11), %xmm5\n"
+    "  movups 216(%r11), %xmm6\n"
+    "  movups 232(%r11), %xmm7\n"
+    "  movups 248(%r11), %xmm8\n"
+    "  movups 264(%r11), %xmm9\n"
+    "  movups 280(%r11), %xmm10\n"
+    "  movups 296(%r11), %xmm11\n"
+    "  movups 312(%r11), %xmm12\n"
+    "  movups 328(%r11), %xmm13\n"
+    "  movups 344(%r11), %xmm14\n"
+    "  movups 360(%r11), %xmm15\n"
+    "  mov 16(%r11), %rax\n"
+    "  mov 24(%r11), %rbx\n"
+    "  mov 32(%r11), %rbp\n"
+    "  mov 40(%r11), %r12\n"
+    "  mov 48(%r11), %r13\n"
+    "  mov 56(%r11), %r14\n"
+    "  mov 64(%r11), %r15\n"
+    "  mov 72(%r11), %rdi\n"
+    "  mov 80(%r11), %rsi\n"
+    "  mov 88(%r11), %rdx\n"
+    "  mov 96(%r11), %r10\n"
+    "  mov 104(%r11), %r8\n"
+    "  mov 112(%r11), %r9\n"
+    "  mov 8(%r11), %rsp\n"
+    "  jmp *0(%r11)\n"
+    ".size kbox_rewrite_new_thread_jump, .-kbox_rewrite_new_thread_jump\n");
+
+__attribute__((no_stack_protector))
+static void *rewrite_new_thread_main(void *arg)
+{
+    struct kbox_rewrite_new_thread *t = arg;
+    struct kbox_syscall_trap_runtime *rt;
+    uint64_t host_fs;
+
+    host_fs = kbox_syscall_trap_read_fs_base();
+    rt = kbox_state_slot_get()->active_trap_runtime;
+    if (!rt || kbox_syscall_trap_thread_bind_host(rt, t->guest_fs, host_fs,
+                                                  t->ctid_ptr) < 0)
+        _exit(127);
+    if (kbox_syscall_trap_thread_current())
+        kbox_syscall_trap_thread_setup_altstack(kbox_syscall_trap_thread_current());
+    t->host_fs = host_fs;
+    t->tid = (pid_t) syscall(SYS_gettid);
+    __atomic_store_n(&t->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&t->go, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause");
+    }
+    /* Switch to the guest's FS/TLS and enter guest code; this never returns. */
+    kbox_syscall_trap_write_fs_base(t->guest_fs);
+    kbox_rewrite_new_thread_jump(t);
+}
+
+static int64_t rewrite_clone_host_thread(struct kbox_rewrite_runtime *runtime,
+                                         uint64_t nr, const uint64_t *args)
+{
+    const struct kbox_host_nrs *h = runtime->ctx->host_nrs;
+    struct kbox_rewrite_new_thread *t;
+    struct kbox_trap_thread_state *pth;
+    pthread_t pt;
+    pthread_attr_t attr;
+    uint64_t flags;
+    int prc;
+
+    if (!h || nr != (uint64_t) h->clone || !args)
+        return -1;
+    flags = args[0];
+    if (!(flags & CLONE_THREAD) || !args[1] || !args[6])
+        return -1;
+    t = calloc(1, sizeof(*t));
+    if (!t)
+        return -ENOMEM;
+    {
+        uint64_t kind = ((const uint64_t *) args)[-1];
+
+        if (kind < 1 || kind > 4)
+            kind = kbox_rewrite_guest_entry_kind;
+        switch (kind) {
+        case 1: /* normal entry */
+            t->rip = args[6];
+            break;
+        case 2: /* wrapper entry: saved return address is just past the frame */
+            t->rip = ((const uint64_t *) args)[44];
+            break;
+        case 3: /* pair entry: continuation is origin + 7-byte site */
+            t->rip = args[6] + 7;
+            break;
+        case 4: /* replay entry: saved continuation at frame + 344 */
+            t->rip = ((const uint64_t *) args)[42];
+            break;
+        default:
+            free(t);
+            return -1;
+        }
+    }
+    t->rsp = args[1];
+    t->rax = 0;
+    t->rbx = 0;
+    t->rbp = 0;
+    t->r12 = 0;
+    t->r13 = 0;
+    t->r14 = 0;
+    t->r15 = 0;
+    t->rdi = args[0];
+    t->rsi = args[1];
+    t->rdx = args[2];
+    t->r10 = args[3];
+    t->r8 = args[4];
+    t->r9 = args[5];
+    memcpy(t->xmm, (const uint8_t *) args + 80, sizeof(t->xmm));
+    pth = kbox_syscall_trap_thread_current();
+    t->guest_fs = (flags & CLONE_SETTLS) ? args[4]
+                                         : (pth ? pth->guest_fs_base : 0);
+    t->ctid_ptr = (flags & CLONE_CHILD_CLEARTID)
+                      ? (void *) (uintptr_t) args[3]
+                      : NULL;
+    t->runtime = runtime;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    prc = pthread_create(&pt, &attr, rewrite_new_thread_main, t);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        free(t);
+        return -prc;
+    }
+    while (!__atomic_load_n(&t->ready, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause");
+    }
+    if (args[2])
+        *(volatile int *) (uintptr_t) args[2] = (int) t->tid;
+    if (args[3] && (flags & CLONE_CHILD_SETTID))
+        *(volatile int *) (uintptr_t) args[3] = (int) t->tid;
+    kbox_syscall_trap_note_thread_created();
+    __atomic_store_n(&t->go, 1, __ATOMIC_RELEASE);
+    return (int64_t) t->tid;
+}
+#endif
+
 static int64_t rewrite_dispatch_result(struct kbox_rewrite_runtime *runtime,
                                        struct kbox_dispatch *dispatch,
                                        uint64_t nr,
@@ -3973,10 +4187,14 @@ static int64_t rewrite_dispatch_result(struct kbox_rewrite_runtime *runtime,
             if (nr == (uint64_t) h->exit &&
                 kbox_syscall_trap_threads_active()) {
                 /* Thread exit: real __NR_exit, not process-wide exit_group. */
-                kbox_syscall_trap_thread_unbind((pid_t) syscall(SYS_gettid));
+                pid_t exit_tid = (pid_t) syscall(SYS_gettid);
+                kbox_syscall_trap_thread_exit_cleanup(exit_tid);
+                kbox_syscall_trap_thread_unbind(exit_tid);
                 kbox_trap_dispatch_gate_leave();
                 {
+                    extern void kbox_lkl_retire_current_host_task(void);
                     extern void kbox_shared_guest_exit_prepare(void);
+                    kbox_lkl_retire_current_host_task();
                     kbox_shared_guest_exit_prepare();
                 }
                 return kbox_syscall_trap_host_syscall6(
@@ -4091,22 +4309,31 @@ static int rewrite_dispatch_request(struct kbox_rewrite_runtime *runtime,
                                     const struct kbox_syscall_request *req,
                                     struct kbox_dispatch *dispatch)
 {
+    struct kbox_supervisor_ctx *dctx;
+    struct kbox_trap_thread_state *th;
+
     if (!runtime || !runtime->ctx || !req || !dispatch)
         return -1;
+    dctx = runtime->ctx;
+    th = kbox_syscall_trap_thread_current_rewrite();
+    if (th && th->wctx)
+        dctx = (struct kbox_supervisor_ctx *) th->wctx;
 
     /* In rewrite mode there is no SIGSYS ucontext: the host sigprocmask
      * fallback in emulate_trap_rt_sigprocmask must run on the guest thread
      * (the signal target), not on the IPC service thread. */
-    if (runtime->ctx->host_nrs &&
-        req->nr == runtime->ctx->host_nrs->rt_sigprocmask) {
-        *dispatch = kbox_dispatch_request(runtime->ctx, req);
+    if (dctx->host_nrs &&
+        req->nr == dctx->host_nrs->rt_sigprocmask) {
+        *dispatch = kbox_dispatch_request(dctx, req);
+        if (dctx->lkl_fs_dirty)
+            runtime->ctx->lkl_fs_dirty = 1;
         return 0;
     }
 
     /* Fast-path: handle LKL-free syscalls (pure emulation, always-CONTINUE)
      * directly on the guest thread without a service-thread round-trip.
      */
-    if (kbox_dispatch_try_local_fast_path(runtime->ctx->host_nrs, req->nr,
+    if (kbox_dispatch_try_local_fast_path(dctx->host_nrs, req->nr,
                                           dispatch))
         return 0;
 
@@ -4115,7 +4342,9 @@ static int rewrite_dispatch_request(struct kbox_rewrite_runtime *runtime,
      * an explicit override for service-thread configurations. */
     if (!kbox_syscall_trap_active_service_running() ||
         rewrite_direct_lkl_enabled()) {
-        *dispatch = kbox_dispatch_request(runtime->ctx, req);
+        *dispatch = kbox_dispatch_request(dctx, req);
+        if (dctx->lkl_fs_dirty)
+            runtime->ctx->lkl_fs_dirty = 1;
         return 0;
     }
 
@@ -5260,14 +5489,20 @@ int64_t kbox_syscall_rewrite_x86_64_dispatch(uint64_t origin_addr,
     if (rewrite_dispatch_request(runtime, &req, &dispatch) < 0)
         return -ENOSYS;
     if (dispatch.thread_clone && dispatch.kind == KBOX_DISPATCH_CONTINUE) {
-        void *tramp = kbox_syscall_trap_thread_clone_trampoline();
+        int64_t child = rewrite_clone_host_thread(runtime, nr, args);
 
-        if (tramp) {
-            /* Entry asm arms the trampoline target with its own continuation
-             * address and restores guest regs/RSP. Slot 352 = args[43]. */
-            ((uint64_t *) (uintptr_t) args)[43] = (uint64_t) (uintptr_t) tramp;
-            return 0;
+        if (child != -1)
+            return child;
+        if (nr == (uint64_t) runtime->ctx->host_nrs->clone3) {
+            void *tramp = kbox_syscall_trap_thread_clone_trampoline();
+
+            if (tramp) {
+                ((uint64_t *) (uintptr_t) args)[43] =
+                    (uint64_t) (uintptr_t) tramp;
+                return 0;
+            }
         }
+        return -ENOSYS;
     }
     return rewrite_dispatch_result(runtime, &dispatch, nr, args[0], args[1],
                                    args[2], args[3], args[4], args[5]);

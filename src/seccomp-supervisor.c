@@ -15,6 +15,8 @@
 #include <fcntl.h>
 /* seccomp types via seccomp.h -> seccomp-defs.h */
 #include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,6 +41,7 @@
 #include "fd-table.h"
 #include <time.h>
 #include "seccomp.h"
+#include "lkl-wrap.h"
 #include "syscall-nr.h"
 #include "syscall-trap-signal.h"
 #ifdef KBOX_HAS_WEB
@@ -1373,6 +1376,431 @@ static void supervise_finish_pending_iov(struct kbox_supervisor_ctx *ctx,
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Optional parallel seccomp supervisor workers (KBOX_SUPERVISOR_WORKERS) */
+/* ------------------------------------------------------------------ */
+
+struct kbox_mt_item {
+    struct kbox_seccomp_notif notif;
+    struct kbox_mt_item *next;
+};
+
+static int mt_debug_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+        cached = getenv("KBOX_MT_DEBUG") != NULL;
+    return cached;
+}
+static volatile int mt_dbg_seq;
+
+struct kbox_mt_state {
+    struct kbox_supervisor_ctx *ctx;
+    pthread_mutex_t qlock;
+    int qevent;
+    struct kbox_mt_item *qhead;
+    struct kbox_mt_item *qtail;
+    volatile int stop;
+    int nworkers;
+    volatile long n_handle;
+    volatile long n_queue;
+    volatile long n_leader;
+    volatile int active;
+    volatile int max_active;
+    pthread_t *threads;
+    struct kbox_mt_worker **workers;
+};
+
+struct kbox_mt_worker {
+    struct kbox_mt_state *mt;
+    struct kbox_supervisor_ctx *wctx;
+    volatile int ready;
+    pid_t root_tgid;
+    pid_t tcache_pid[32];
+    pid_t tcache_tgid[32];
+    int tcache_n;
+};
+
+static int mt_env_workers(int lkl_cpus)
+{
+    const char *v = getenv("KBOX_SUPERVISOR_WORKERS");
+    int n;
+
+    if (!v || !*v)
+        return 1;
+    if (strcmp(v, "auto") == 0) {
+        n = lkl_cpus > 0 ? lkl_cpus : 2;
+    } else {
+        n = atoi(v);
+    }
+    if (n < 1)
+        n = 1;
+    if (n > 16)
+        n = 16;
+    return n;
+}
+
+static void mt_queue_push(struct kbox_mt_state *mt,
+                          const struct kbox_seccomp_notif *notif)
+{
+    struct kbox_mt_item *it = malloc(sizeof(*it));
+    uint64_t one = 1;
+
+    if (!it)
+        return;
+    it->notif = *notif;
+    it->next = NULL;
+    pthread_mutex_lock(&mt->qlock);
+    if (mt->qtail)
+        mt->qtail->next = it;
+    else
+        mt->qhead = it;
+    mt->qtail = it;
+    pthread_mutex_unlock(&mt->qlock);
+    (void) write(mt->qevent, &one, sizeof(one));
+}
+
+static struct kbox_mt_item *mt_queue_pop(struct kbox_mt_state *mt)
+{
+    struct kbox_mt_item *it;
+    pthread_mutex_lock(&mt->qlock);
+    it = mt->qhead;
+    if (it) {
+        mt->qhead = it->next;
+        if (!mt->qhead)
+            mt->qtail = NULL;
+    }
+    pthread_mutex_unlock(&mt->qlock);
+    return it;
+}
+
+static int mt_worker_pid_is_root(struct kbox_mt_worker *w, pid_t pid)
+{
+    pid_t tgid;
+
+    for (int i = 0; i < w->tcache_n; i++) {
+        if (w->tcache_pid[i] == pid)
+            return w->tcache_tgid[i] == w->root_tgid;
+    }
+    tgid = kbox_proc_fd_host_tgid(pid);
+    if (w->tcache_n < 32) {
+        w->tcache_pid[w->tcache_n] = pid;
+        w->tcache_tgid[w->tcache_n] = tgid;
+        w->tcache_n++;
+    }
+    return tgid == w->root_tgid;
+}
+
+static int mt_fd_safe(struct kbox_mt_worker *w, long fd, int allow_shadow)
+{
+    struct kbox_fd_table *t = w->wctx->fd_table;
+    struct kbox_fd_entry *e;
+    long lkl;
+    int safe = 0;
+
+    if (!t || fd < 0)
+        return 0;
+    kbox_dispatch_lock_enter();
+    lkl = kbox_fd_table_get_lkl(t, fd);
+    e = kbox_fd_table_entry(t, fd);
+    if (lkl >= 0 && e && e->sup_fd < 0 && !e->lkl_tty && !e->listening &&
+        e->shadow_writeback == KBOX_SHADOW_WB_NONE) {
+        if (e->lifecycle == KBOX_FD_LIFECYCLE_VIRTUAL)
+            safe = 1;
+        else if (allow_shadow &&
+                 (e->lifecycle == KBOX_FD_LIFECYCLE_LOCAL_ONLY_SHADOW ||
+                  e->lifecycle == KBOX_FD_LIFECYCLE_SAME_FD_SHADOW))
+            safe = 1;
+    }
+    kbox_dispatch_lock_exit();
+    return safe;
+}
+
+static int mt_worker_can_handle(struct kbox_mt_worker *w,
+                                const struct kbox_syscall_request *req)
+{
+    const struct kbox_host_nrs *h = w->mt->ctx->host_nrs;
+    int nr = req->nr;
+
+    if (!h || req->source != KBOX_SYSCALL_SOURCE_SECCOMP)
+        return 0;
+    if (!mt_worker_pid_is_root(w, req->pid))
+        return 0;
+    if (nr == h->getpid || nr == h->gettid || nr == h->getuid ||
+        nr == h->geteuid || nr == h->getgid || nr == h->getegid ||
+        nr == h->clock_gettime || nr == h->newfstatat ||
+        nr == h->stat || nr == h->lstat || nr == h->statx)
+        return 1;
+    if (nr == h->fstat)
+        return mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
+    if (nr == h->open || nr == h->openat) {
+        int fi = (nr == h->open) ? 1 : 2;
+        long flags = (long) kbox_syscall_request_arg(req, (size_t) fi);
+        if ((flags & O_ACCMODE) != O_RDONLY)
+            return 0;
+        if (flags & (O_CREAT | O_TRUNC | O_APPEND
+#ifdef O_TMPFILE
+                     | O_TMPFILE
+#endif
+                     | O_PATH))
+            return 0;
+        return 1;
+    }
+    if (nr == h->close) {
+        int ok = mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
+        if (!ok && mt_debug_enabled()) {
+            long fd = (long) kbox_syscall_request_arg(req, 0);
+            struct kbox_fd_entry *e = kbox_fd_table_entry(w->wctx->fd_table, fd);
+            fprintf(stderr, "MTDBG close-unsafe fd=%ld lkl=%ld e=%p host=%ld sp=%d sup=%d tty=%d listen=%d wb=%d life=%d\n",
+                    fd, kbox_fd_table_get_lkl(w->wctx->fd_table, fd), (void*)e,
+                    e?e->host_fd:-99, e?e->shadow_sp:-99, e?e->sup_fd:-99,
+                    e?e->lkl_tty:-1, e?e->listening:-1, e?e->shadow_writeback:-1,
+                    e?(int)e->lifecycle:-1);
+        }
+        return ok;
+    }
+    if (nr == h->read || nr == h->pread64)
+        return mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
+    if (nr == h->write || nr == h->pwrite64)
+        return mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 0);
+    return 0;
+}
+
+static void mt_worker_scan_inherited(struct kbox_mt_worker *w)
+{
+    struct kbox_supervisor_ctx *c = w->wctx;
+    char fd_dir_path[64];
+    DIR *fd_dir;
+    struct dirent *de;
+
+    if (c->inherited_fds_state == KBOX_CACHE_VALID)
+        return;
+    kbox_dispatch_lock_enter();
+    if (c->inherited_fds_state == KBOX_CACHE_VALID) {
+        kbox_dispatch_lock_exit();
+        return;
+    }
+    snprintf(fd_dir_path, sizeof(fd_dir_path), "/proc/%d/fd",
+             (int) w->mt->ctx->child_pid);
+    fd_dir = opendir(fd_dir_path);
+    if (fd_dir) {
+        while ((de = readdir(fd_dir)) != NULL) {
+            char *endp;
+            long ifd;
+            if (de->d_name[0] == '.')
+                continue;
+            errno = 0;
+            ifd = strtol(de->d_name, &endp, 10);
+            if (errno || *endp != '\0' || ifd < 0 || ifd >= KBOX_FD_BASE)
+                continue;
+            if (kbox_fd_table_get_lkl(c->fd_table, ifd) != -1)
+                continue;
+            kbox_fd_table_insert_at(c->fd_table, ifd,
+                                    KBOX_LKL_FD_SHADOW_ONLY, 0);
+        }
+        closedir(fd_dir);
+    }
+    c->inherited_fds_state = KBOX_CACHE_VALID;
+    w->mt->ctx->inherited_fds_state = KBOX_CACHE_VALID;
+    kbox_dispatch_lock_exit();
+}
+
+static void *mt_worker_main(void *arg)
+{
+    struct kbox_mt_worker *w = arg;
+    struct kbox_mt_state *mt = w->mt;
+    struct kbox_seccomp_notif notif;
+
+    /* Bootstrap this worker's LKL host task before any other worker can
+     * enter new_host_task(); concurrent first-syscall host-task creation
+     * races on host0/host_task_id inside this LKL SMP prototype. */
+    (void) kbox_lkl_close(w->wctx->sysnrs, -1);
+    __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+
+    while (!mt->stop && !supervisor_term_signal) {
+        struct pollfd pfd;
+        int pr;
+        int ret;
+        struct kbox_syscall_request req;
+        struct kbox_dispatch d;
+        struct kbox_seccomp_notif_resp resp;
+
+        pfd.fd = mt->ctx->listener_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))
+            break;
+        if (!(pfd.revents & POLLIN))
+            continue;
+        ret = kbox_notify_recv(mt->ctx->listener_fd, &notif);
+        if (ret < 0) {
+            int e = -ret;
+            if (e == EINTR || e == EAGAIN || e == ENOENT)
+                continue;
+            break;
+        }
+        if (notif.flags & KBOX_SECCOMP_NOTIF_FLAG_RESULT) {
+            mt_queue_push(mt, &notif);
+            continue;
+        }
+        if (kbox_syscall_request_from_notif(&notif, &req) < 0) {
+            mt_queue_push(mt, &notif);
+            continue;
+        }
+        if (!mt_worker_can_handle(w, &req)) {
+            __atomic_add_fetch(&mt->n_queue, 1, __ATOMIC_RELAXED);
+            if (mt_debug_enabled() && __atomic_add_fetch(&mt_dbg_seq, 1, __ATOMIC_RELAXED) < 200)
+                fprintf(stderr, "MTDBG worker=%p queue nr=%d pid=%d\n", (void*)w, req.nr, (int)req.pid);
+            mt_queue_push(mt, &notif);
+            continue;
+        }
+        if (mt_debug_enabled() && __atomic_add_fetch(&mt_dbg_seq, 1, __ATOMIC_RELAXED) < 200)
+            fprintf(stderr, "MTDBG worker=%p handle nr=%d pid=%d\n", (void*)w, req.nr, (int)req.pid);
+        mt_worker_scan_inherited(w);
+        __atomic_add_fetch(&mt->n_handle, 1, __ATOMIC_RELAXED);
+        {
+            int a = __atomic_add_fetch(&mt->active, 1, __ATOMIC_ACQ_REL);
+            int m = __atomic_load_n(&mt->max_active, __ATOMIC_ACQUIRE);
+            while (a > m && !__atomic_compare_exchange_n(&mt->max_active, &m, a, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        }
+        w->wctx->lkl_fs_dirty = 0;
+        d = kbox_dispatch_request(w->wctx, &req);
+        __atomic_sub_fetch(&mt->active, 1, __ATOMIC_ACQ_REL);
+        if (d.kind == KBOX_DISPATCH_DEFER) {
+            /* Parallel-safe set has no deferred handlers.  Never leave the
+             * guest blocked without a response: report EIO. */
+            d = kbox_dispatch_errno(EIO);
+        }
+        if (w->wctx->lkl_fs_dirty)
+            __atomic_store_n(&mt->ctx->lkl_fs_dirty, 1, __ATOMIC_RELEASE);
+        build_response(&resp, notif.id, &d);
+        (void) kbox_notify_send(mt->ctx->listener_fd, &resp);
+    }
+    return NULL;
+}
+
+static void mt_start(struct kbox_mt_state *mt,
+                     struct kbox_supervisor_ctx *ctx,
+                     int nworkers)
+{
+    memset(mt, 0, sizeof(*mt));
+    mt->ctx = ctx;
+    mt->nworkers = 0;
+    if (nworkers <= 1)
+        return;
+    if (getenv("KBOX_SHARED_LKL") &&
+        strcmp(getenv("KBOX_SHARED_LKL"), "0") != 0) {
+        fprintf(stderr, "kbox: supervisor workers disabled with shared LKL\n");
+        return;
+    }
+    pthread_mutex_init(&mt->qlock, NULL);
+    mt->qevent = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE);
+    if (mt->qevent < 0) {
+        pthread_mutex_destroy(&mt->qlock);
+        return;
+    }
+    mt->threads = calloc((size_t) nworkers, sizeof(*mt->threads));
+    mt->workers = calloc((size_t) nworkers, sizeof(*mt->workers));
+    if (!mt->threads || !mt->workers)
+        goto fail;
+    for (int i = 0; i < nworkers; i++) {
+        struct kbox_mt_worker *w = calloc(1, sizeof(*w));
+        if (!w)
+            goto fail;
+        w->mt = mt;
+        w->wctx = malloc(sizeof(*w->wctx));
+        if (!w->wctx) {
+            free(w);
+            goto fail;
+        }
+        *w->wctx = *ctx;
+        w->wctx->proc_fd.initialized = 0;
+        w->wctx->fd_table = ctx->fd_table;
+        w->wctx->web = NULL;
+        w->wctx->pending_accepts_active = 0;
+        w->wctx->pending_polls_active = 0;
+        w->wctx->pending_polls_timed = 0;
+        w->wctx->pending_recvmsgs_active = 0;
+        w->wctx->pending_reads_active = 0;
+        w->wctx->pending_writes_active = 0;
+        w->wctx->pending_iovs_active = 0;
+        w->wctx->lkl_fs_dirty = 0;
+        w->wctx->no_read_shadow = 1;
+        w->root_tgid = ctx->fd_table && ctx->fd_table->tgid > 0
+                            ? ctx->fd_table->tgid : ctx->child_pid;
+        mt->workers[i] = w;
+        if (pthread_create(&mt->threads[i], NULL, mt_worker_main, w) != 0) {
+            free(w->wctx);
+            free(w);
+            mt->workers[i] = NULL;
+            goto fail;
+        }
+        mt->nworkers++;
+        for (int spin = 0; spin < 5000 && !__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE); spin++)
+            usleep(1000);
+    }
+    return;
+fail:
+    mt->stop = 1;
+    for (int i = 0; i < mt->nworkers; i++) {
+        pthread_join(mt->threads[i], NULL);
+        free(mt->workers[i]->wctx);
+        free(mt->workers[i]);
+        mt->workers[i] = NULL;
+    }
+    free(mt->threads); mt->threads = NULL;
+    free(mt->workers); mt->workers = NULL;
+    close(mt->qevent); mt->qevent = -1;
+    pthread_mutex_destroy(&mt->qlock);
+    mt->nworkers = 0;
+    fprintf(stderr, "kbox: supervisor worker start failed; using single thread\n");
+}
+
+static void mt_stop(struct kbox_mt_state *mt)
+{
+    struct kbox_mt_item *it;
+    if (mt->nworkers <= 0)
+        return;
+    mt->stop = 1;
+    for (int i = 0; i < mt->nworkers; i++) {
+        int joined = 0;
+        for (int spin = 0; spin < 2000; spin++) {
+            if (pthread_tryjoin_np(mt->threads[i], NULL) == 0) {
+                joined = 1;
+                break;
+            }
+            usleep(1000);
+        }
+        if (!joined)
+            fprintf(stderr, "kbox: worker %d did not join; exiting supervisor\n", i);
+    }
+    if (mt_debug_enabled())
+        fprintf(stderr, "MTDBG summary handle=%ld queue=%ld leader=%ld max_active=%d\n",
+                mt->n_handle, mt->n_queue, mt->n_leader, mt->max_active);
+    for (int i = 0; i < mt->nworkers; i++) {
+        if (mt->threads[i] && pthread_tryjoin_np(mt->threads[i], NULL) == 0) {
+            free(mt->workers[i]->wctx);
+            free(mt->workers[i]);
+        }
+    }
+    free(mt->threads);
+    free(mt->workers);
+    while ((it = mt_queue_pop(mt)) != NULL)
+        free(it);
+    close(mt->qevent);
+    pthread_mutex_destroy(&mt->qlock);
+    mt->nworkers = 0;
+}
+
 static int supervise_loop(struct kbox_supervisor_ctx *ctx)
 {
     struct kbox_seccomp_notif notif;
@@ -1380,6 +1808,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
     struct kbox_syscall_request req;
     struct kbox_dispatch d;
     struct pollfd pfds[2 + KBOX_PENDING_MAX];
+    struct kbox_mt_state mt;
     int exit_code = -1;
     int ret;
     int sigchld_fd;
@@ -1399,6 +1828,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
         fprintf(stderr, "signalfd: %s\n", strerror(errno));
         return -1;
     }
+    mt_start(&mt, ctx, mt_env_workers(kbox_lkl_nr_cpus()));
 
     poll_timeout = -1;
 #ifdef KBOX_HAS_WEB
@@ -1417,7 +1847,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
          * wait syscall shows up directly in the seccomp fast path on
          * syscall-heavy workloads.
          */
-        pfds[0].fd = ctx->listener_fd;
+        pfds[0].fd = mt.nworkers > 1 ? mt.qevent : ctx->listener_fd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         pfds[1].fd = sigchld_fd;
@@ -1521,27 +1951,41 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             continue;
 
         /* Receive notification. */
-        ret = kbox_notify_recv(ctx->listener_fd, &notif);
-        if (ret < 0) {
-            int e = -ret;
-            if (e == EINTR || e == EAGAIN || e == ENOENT) {
-#ifdef KBOX_HAS_WEB
-                if (e == ENOENT && ctx->web)
-                    kbox_web_counters(ctx->web)->recv_enoent++;
-#endif
-                if (e == ENOENT) {
-                    ret = supervise_reap_children(ctx, &exit_code);
-                    if (ret < 0) {
-                        fprintf(stderr, "waitpid: %s\n", strerror(errno));
-                        goto out;
-                    }
-                    if (ret == 1)
-                        goto out;
-                }
+        if (mt.nworkers > 1) {
+            struct kbox_mt_item *it;
+            uint64_t evc;
+            (void) read(mt.qevent, &evc, sizeof(evc));
+            it = mt_queue_pop(&mt);
+            if (!it)
                 continue;
+            __atomic_add_fetch(&mt.n_leader, 1, __ATOMIC_RELAXED);
+            if (mt_debug_enabled() && __atomic_add_fetch(&mt_dbg_seq, 1, __ATOMIC_RELAXED) < 200)
+                fprintf(stderr, "MTDBG leader pop flags=%x\n", it->notif.flags);
+            notif = it->notif;
+            free(it);
+        } else {
+            ret = kbox_notify_recv(ctx->listener_fd, &notif);
+            if (ret < 0) {
+                int e = -ret;
+                if (e == EINTR || e == EAGAIN || e == ENOENT) {
+#ifdef KBOX_HAS_WEB
+                    if (e == ENOENT && ctx->web)
+                        kbox_web_counters(ctx->web)->recv_enoent++;
+#endif
+                    if (e == ENOENT) {
+                        ret = supervise_reap_children(ctx, &exit_code);
+                        if (ret < 0) {
+                            fprintf(stderr, "waitpid: %s\n", strerror(errno));
+                            goto out;
+                        }
+                        if (ret == 1)
+                            goto out;
+                    }
+                    continue;
+                }
+                fprintf(stderr, "kbox_notify_recv: %s\n", strerror(e));
+                goto out;
             }
-            fprintf(stderr, "kbox_notify_recv: %s\n", strerror(e));
-            goto out;
         }
 
         /* A result record is one-way (not a syscall request); it must be
@@ -1561,6 +2005,8 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             fprintf(stderr, "kbox: failed to decode seccomp notification\n");
             goto out;
         }
+        if (mt.nworkers > 1 && mt_debug_enabled() && __atomic_add_fetch(&mt_dbg_seq, 1, __ATOMIC_RELAXED) < 200)
+            fprintf(stderr, "MTDBG leader dispatch nr=%d pid=%d\n", req.nr, (int)req.pid);
 
         /* One-time scan: register every FD the child inherited from the
          * parent environment as SHADOW_ONLY.  Without this, FDs beyond
@@ -1770,6 +2216,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
     }
 
 out:
+    mt_stop(&mt);
     close(sigchld_fd);
     return exit_code;
 }
@@ -2057,6 +2504,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
     ctx.active_guest_mem_backend = KBOX_GUEST_MEM_PROCESS_VM;
     ctx.fd_inject_ops = NULL;
     ctx.fd_inject_mode = KBOX_FD_INJECT_UNSET;
+    ctx.no_read_shadow = getenv("KBOX_READ_SHADOW") ? 0 : 1;
     ctx.exec_mode = KBOX_EXEC_MODE_UNSELECTED;
     kbox_exec_mode_transition(&ctx, KBOX_EXEC_MODE_SECCOMP_SUPERVISOR);
     ctx.web = web;

@@ -874,6 +874,7 @@ static int run_trap_launch(const struct kbox_image_args *args,
      * would wait forever).  Inline dispatch also avoids the per-syscall
      * futex hop and the second thread competing for lkl_cpu_get(). */
     runtime.no_service = 1;
+    runtime.inproc_mt = 0;
     if (kbox_syscall_trap_runtime_install(&runtime, &ctx) < 0) {
         fprintf(stderr,
                 "kbox: trap launch failed: cannot install SIGSYS handler\n");
@@ -1055,6 +1056,7 @@ static int run_rewrite_launch(const struct kbox_image_args *args,
     /* Rewrite is in-process: run LKL-touching dispatches inline on the
      * guest thread instead of paying a per-syscall service-thread roundtrip. */
     trap_runtime.no_service = 1;
+    trap_runtime.inproc_mt = 1;
     if (kbox_syscall_trap_runtime_install(&trap_runtime, &ctx) < 0) {
         fprintf(stderr,
                 "kbox: rewrite launch failed: cannot install SIGSYS handler\n");

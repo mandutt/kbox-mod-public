@@ -83,8 +83,9 @@ int kbox_shadow_create(const struct kbox_sysnrs *s, long lkl_fd)
      */
     long off = 0;
     long remaining = (long) kst.st_size;
-    /* Static buffer: supervisor is single-threaded, no re-entrancy. */
-    static char buf[SHADOW_CHUNK_LEN];
+    /* Per-thread buffer: supervisor worker threads may create shadows
+     * concurrently. */
+    static __thread char buf[SHADOW_CHUNK_LEN];
 
     while (remaining > 0) {
         long chunk = remaining;

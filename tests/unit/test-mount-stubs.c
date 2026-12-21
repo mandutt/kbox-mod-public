@@ -113,3 +113,8 @@ int kbox_lkl_shared_map_kernel(void)
 {
     return 0;
 }
+
+int kbox_lkl_nr_cpus(void)
+{
+    return 1;
+}

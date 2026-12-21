@@ -79,6 +79,8 @@ struct kbox_trap_thread_state {
     pid_t pending_self_tgid;
     pid_t pending_self_tid;
     int pending_sigmask_apply;
+    void *wctx; /* per-thread kbox_supervisor_ctx copy (trap/rewrite MT) */
+    void *clear_child_tid; /* guest child_tid pointer (CLONE_CHILD_CLEARTID) */
 };
 
 /* Shared-LKL guest threads: serialize in-process dispatch and lazily bind
@@ -89,6 +91,12 @@ void kbox_trap_dispatch_gate_enter(void);
 void kbox_trap_dispatch_gate_leave(void);
 int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime,
                                        uint64_t guest_fs);
+int kbox_syscall_trap_thread_bind_host(struct kbox_syscall_trap_runtime *runtime,
+                                       uint64_t guest_fs, uint64_t host_fs,
+                                       void *clear_child_tid);
+void kbox_syscall_trap_thread_exit_cleanup(pid_t tid);
+uint64_t kbox_syscall_trap_read_fs_base(void);
+void kbox_syscall_trap_write_fs_base(uint64_t fs);
 void kbox_syscall_trap_thread_setup_altstack(struct kbox_trap_thread_state *th);
 void *kbox_syscall_trap_thread_clone_trampoline(void);
 void kbox_syscall_trap_thread_arm_trampoline(void *tramp, uint64_t target);
@@ -134,6 +142,7 @@ struct kbox_syscall_trap_runtime {
     enum kbox_trap_install_state install_state;
     int sqpoll;
     int no_service;
+    int inproc_mt; /* rewrite: allow concurrent guest-thread dispatch */
     struct kbox_trap_thread_state *thread_state;
 };
 
@@ -263,6 +272,7 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime);
 void kbox_syscall_trap_thread_unbind(pid_t tid);
 void kbox_shared_guest_exit_prepare(void);
 struct kbox_trap_thread_state *kbox_syscall_trap_thread_current(void);
+struct kbox_trap_thread_state *kbox_syscall_trap_thread_current_rewrite(void);
 
 int kbox_syscall_trap_runtime_install(struct kbox_syscall_trap_runtime *runtime,
                                       struct kbox_supervisor_ctx *ctx);

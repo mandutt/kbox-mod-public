@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "lkl-wrap.h"
+
 enum kbox_vproc_kind kbox_vproc_path_kind(const char *path)
 {
     if (!path)
@@ -177,6 +179,13 @@ int kbox_vproc_build_content_ex(enum kbox_vproc_kind kind,
         return 0;
     }
     if (kind == KBOX_VPROC_STATUS) {
+        int nrc = kbox_lkl_nr_cpus();
+        unsigned long cpu_mask = nrc >= 64 ? ~0UL : ((1UL << nrc) - 1);
+        char cpu_list[32];
+        if (nrc <= 1)
+            snprintf(cpu_list, sizeof(cpu_list), "0");
+        else
+            snprintf(cpu_list, sizeof(cpu_list), "0-%d", nrc - 1);
         n = snprintf(
             buf, cap,
             "Name:\t%s\n"
@@ -208,14 +217,14 @@ int kbox_vproc_build_content_ex(enum kbox_vproc_kind kind,
             "CapAmb:\t0000000000000000\n"
             "NoNewPrivs:\t0\n"
             "Seccomp:\t0\n"
-            "Cpus_allowed:\t1\n"
-            "Cpus_allowed_list:\t0\n"
+            "Cpus_allowed:\t%lx\n"
+            "Cpus_allowed_list:\t%s\n"
             "Mems_allowed:\t1\n"
             "Mems_allowed_list:\t0\n"
             "voluntary_ctxt_switches:\t0\n"
             "nonvoluntary_ctxt_switches:\t0\n",
             comm, pid, pid, ppid, uid, uid, uid, uid, gid, gid, gid, gid,
-            gid);
+            gid, cpu_mask, cpu_list);
         if (n < 0 || (size_t) n >= cap)
             return -1;
         *out_len = (size_t) n;
@@ -231,21 +240,29 @@ int kbox_vproc_build_content_ex(enum kbox_vproc_kind kind,
         return 0;
     }
     if (kind == KBOX_VPROC_CPUINFO) {
-        n = snprintf(
-            buf, cap,
-            "processor\t: 0\n"
-            "vendor_id\t: KboxVirtual\n"
-            "cpu family\t: 6\n"
-            "model\t\t: 0\n"
-            "model name\t: kbox virtual CPU\n"
-            "stepping\t: 0\n"
-            "cpu MHz\t\t: 2000.000\n"
-            "cache size\t: 1024 KB\n"
-            "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr "
-            "pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm\n");
-        if (n < 0 || (size_t) n >= cap)
-            return -1;
-        *out_len = (size_t) n;
+        int ncpus = kbox_lkl_nr_cpus();
+        size_t off = 0;
+        int cpu;
+
+        for (cpu = 0; cpu < ncpus; cpu++) {
+            n = snprintf(
+                buf + off, cap - off,
+                "processor\t: %d\n"
+                "vendor_id\t: KboxVirtual\n"
+                "cpu family\t: 6\n"
+                "model\t\t: 0\n"
+                "model name\t: kbox virtual CPU\n"
+                "stepping\t: 0\n"
+                "cpu MHz\t\t: 2000.000\n"
+                "cache size\t: 1024 KB\n"
+                "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr "
+                "pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm\n\n",
+                cpu);
+            if (n < 0 || (size_t) n >= cap - off)
+                return -1;
+            off += (size_t) n;
+        }
+        *out_len = off;
         return 0;
     }
     if (kind == KBOX_VPROC_MEMINFO) {

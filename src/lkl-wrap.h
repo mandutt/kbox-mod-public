@@ -45,6 +45,7 @@ long lkl_syscall6(long nr,
                   long a5,
                   long a6);
 const char *kbox_err_text(long code);
+int kbox_lkl_nr_cpus(void);
 int kbox_lkl_shared_prepare(void);
 int kbox_lkl_shared_active(void);
 void kbox_lkl_shared_keeper_mark(void);
@@ -63,6 +64,7 @@ void kbox_lkl_shared_tls_save(struct kbox_lkl_shared_tls_snapshot *out);
 void kbox_lkl_shared_tls_restore(const struct kbox_lkl_shared_tls_snapshot *in);
 void kbox_lkl_shared_clone_vm_child_reset(void);
 void kbox_lkl_shared_retire_host_task(void);
+void kbox_lkl_retire_current_host_task(void);
 void *kbox_lkl_shared_current_host_task(void);
 int kbox_lkl_shared_retire_task_ptr(void *task);
 void kbox_lkl_shared_release_stack(void);

@@ -26,6 +26,7 @@
  */
 
 #include "vproc.h"
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 /* seccomp types via seccomp.h -> seccomp-defs.h */
@@ -131,7 +132,56 @@ static void ap_trace(char tag)
  * instead of malloc avoids heap allocation from the SIGSYS handler in trap /
  * rewrite mode, where the guest may hold glibc heap locks.
  */
-uint8_t dispatch_scratch[KBOX_IO_CHUNK_LEN];
+__thread uint8_t dispatch_scratch[KBOX_IO_CHUNK_LEN];
+
+/* Serialize the non-LKL portions of dispatch across supervisor workers while
+ * allowing the actual LKL kernel syscall to run concurrently on another CPU.
+ * The recursive depth counter is thread-local; nested dispatch calls keep the
+ * mutex held.  lkl-wrap calls the pre/post hooks around every lkl_syscall(). */
+static pthread_mutex_t kbox_dispatch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static __thread int kbox_dispatch_depth;
+static __thread int kbox_lkl_unlocked_depth;
+
+void kbox_dispatch_lock_enter(void)
+{
+    static int lockmode = -1;
+    if (lockmode < 0)
+        lockmode = getenv("KBOX_DISPATCH_LOCK") != NULL;
+    if (!lockmode)
+        return;
+    if (kbox_dispatch_depth++ == 0)
+        pthread_mutex_lock(&kbox_dispatch_mutex);
+}
+
+void kbox_dispatch_lock_exit(void)
+{
+    if (kbox_dispatch_depth <= 0)
+        return;
+    if (--kbox_dispatch_depth == 0)
+        pthread_mutex_unlock(&kbox_dispatch_mutex);
+}
+
+void kbox_lkl_call_pre(void)
+{
+    static int serial = -1;
+    if (serial < 0)
+        serial = getenv("KBOX_DISPATCH_SERIAL") != NULL;
+    if (serial)
+        return;
+    if (kbox_dispatch_depth > 0 && kbox_lkl_unlocked_depth++ == 0)
+        pthread_mutex_unlock(&kbox_dispatch_mutex);
+}
+
+void kbox_lkl_call_post(void)
+{
+    static int serial = -1;
+    if (serial < 0)
+        serial = getenv("KBOX_DISPATCH_SERIAL") != NULL;
+    if (serial)
+        return;
+    if (kbox_lkl_unlocked_depth > 0 && --kbox_lkl_unlocked_depth == 0)
+        pthread_mutex_lock(&kbox_dispatch_mutex);
+}
 
 static struct kbox_dispatch emulate_trap_rt_sigprocmask(
     const struct kbox_syscall_request *req,
@@ -2232,6 +2282,8 @@ int ensure_same_fd_shadow(struct kbox_supervisor_ctx *ctx,
 
     if (!ctx || !req || !ctx->fd_table || fd < 0 || lkl_fd < 0)
         return 0;
+    if (ctx->no_read_shadow)
+        return 0;
 
     entry = fd_table_entry(ctx->fd_table, fd);
     if (!entry)
@@ -2737,25 +2789,19 @@ static struct kbox_dispatch finish_open_dispatch(
         return track_open_dispatch_path(ctx, shadow_dispatch, guest_path);
     }
 
-    long vfd = kbox_fd_table_insert(ctx->fd_table, lkl_fd,
-                                    kbox_is_tty_like_path(translated));
+    long vfd = kbox_fd_table_insert_open_ex(
+        ctx->fd_table, lkl_fd, kbox_is_tty_like_path(translated),
+        path_is_lkl_pty(translated), (flags & O_CLOEXEC) ? 1 : 0,
+#ifdef O_PATH
+        (flags & O_PATH) ? 1 : 0,
+#else
+        0,
+#endif
+        guest_path);
     if (vfd < 0) {
         lkl_close_and_invalidate(ctx, lkl_fd);
         return kbox_dispatch_errno(EMFILE);
     }
-    if (flags & O_CLOEXEC)
-        kbox_fd_table_set_cloexec(ctx->fd_table, vfd, 1);
-#ifdef O_PATH
-    if (flags & O_PATH)
-        kbox_fd_table_set_opath(ctx->fd_table, vfd, 1);
-#endif
-    if (path_is_lkl_pty(translated)) {
-        struct kbox_fd_entry *pe = fd_table_entry(ctx->fd_table, vfd);
-        if (pe)
-            pe->lkl_tty = 1;
-    }
-    if (guest_path && guest_path[0])
-        (void) kbox_fd_table_set_guest_path(ctx->fd_table, vfd, guest_path);
     return kbox_dispatch_value((int64_t) vfd);
 }
 
@@ -9608,10 +9654,18 @@ static int sched_affinity_pid_valid(const struct kbox_supervisor_ctx *ctx,
     return vproc_guest_member(ctx, pid);
 }
 
-/* LKL has one online CPU (cpu0); report/accept only that CPU in affinity
- * queries.  Without this, host sched_getaffinity leaks the host CPU mask and
- * tools such as nproc size worker pools for CPUs the guest kernel does not
- * have. */
+/* Report only the CPUs that the LKL kernel actually has online.  Without
+ * this, host sched_getaffinity leaks the host CPU mask and tools such as nproc
+ * size worker pools for CPUs the guest kernel does not have. */
+static unsigned long kbox_guest_cpu_mask(void)
+{
+    int n = kbox_lkl_nr_cpus();
+
+    if (n >= 64)
+        return ~0UL;
+    return (1UL << n) - 1;
+}
+
 static struct kbox_dispatch forward_sched_getaffinity(
     const struct kbox_syscall_request *req,
     struct kbox_supervisor_ctx *ctx)
@@ -9619,7 +9673,7 @@ static struct kbox_dispatch forward_sched_getaffinity(
     pid_t target = (pid_t) to_c_long_arg(kbox_syscall_request_arg(req, 0));
     uint64_t len = kbox_syscall_request_arg(req, 1);
     uint64_t remote = kbox_syscall_request_arg(req, 2);
-    unsigned long mask = 1UL;
+    unsigned long mask = kbox_guest_cpu_mask();
 
     if (!sched_affinity_pid_valid(ctx, req, target))
         return kbox_dispatch_errno(ESRCH);
@@ -9653,8 +9707,11 @@ static struct kbox_dispatch forward_sched_setaffinity(
                             &mask, sizeof(mask));
     if (rc < 0)
         return kbox_dispatch_errno(-rc);
-    if (mask != 1UL)
-        return kbox_dispatch_errno(EINVAL);
+    {
+        unsigned long allowed = kbox_guest_cpu_mask();
+        if (!mask || (mask & ~allowed))
+            return kbox_dispatch_errno(EINVAL);
+    }
     return kbox_dispatch_value(0);
 }
 
@@ -11007,9 +11064,12 @@ struct kbox_dispatch kbox_dispatch_request(
 {
     /* Callers that run on the guest thread (trap handler, rewrite trampoline)
      * or on the IPC service thread already run with kbox's host FS base. */
-    struct kbox_dispatch d = kbox_dispatch_request_inner(ctx, req);
+    struct kbox_dispatch d;
+    kbox_dispatch_lock_enter();
+    d = kbox_dispatch_request_inner(ctx, req);
     if (ctx && req && dispatch_request_may_mutate_fs(ctx->host_nrs, req))
         ctx->lkl_fs_dirty = 1;
+    kbox_dispatch_lock_exit();
     return d;
 }
 
@@ -11758,18 +11818,12 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                         kbox_syscall_request_pid(req));
             return kbox_dispatch_errno(EPERM);
         }
-        if ((cflags & CLONE_THREAD) && request_uses_trap_signals(req) &&
-            !kbox_lkl_shared_active()) {
-            if (ctx->verbose)
-                fprintf(stderr,
-                        "kbox: clone denied: CLONE_THREAD in trap/rewrite mode "
-                        "(pid=%u, use --syscall-mode=seccomp)\n",
-                        kbox_syscall_request_pid(req));
-            return kbox_dispatch_errno(EPERM);
-        }
+        /* CLONE_THREAD is allowed in in-process trap/rewrite mode now:
+         * guest threads enter dispatch on their own host threads. */
         /* A process clone is a fork: the in-process runtimes cannot host the
          * child (see the fork denial above). */
-        if (request_uses_trap_signals(req) && !kbox_lkl_shared_active()) {
+        if (request_uses_trap_signals(req) && !kbox_lkl_shared_active() &&
+            !(cflags & CLONE_THREAD)) {
             if (ctx->verbose)
                 fprintf(stderr,
                         "kbox: clone denied: fork is unsupported in "
@@ -11799,12 +11853,10 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
         if (cflags & CLONE_THREAD)
             kbox_syscall_trap_note_thread_created();
         struct kbox_dispatch d = kbox_dispatch_continue();
-        if (cflags & CLONE_THREAD) {
-            if (kbox_lkl_shared_active() &&
-                (req->source == KBOX_SYSCALL_SOURCE_TRAP ||
-                 req->source == KBOX_SYSCALL_SOURCE_REWRITE))
-                d.thread_clone = 1;
-        }
+        if ((cflags & CLONE_THREAD) &&
+            (req->source == KBOX_SYSCALL_SOURCE_TRAP ||
+             req->source == KBOX_SYSCALL_SOURCE_REWRITE))
+            d.thread_clone = 1;
         if (!(cflags & CLONE_THREAD))
             d.creates_process = 1;
         return d;

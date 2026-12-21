@@ -311,6 +311,9 @@ struct kbox_supervisor_ctx {
     /* Set when a dispatched syscall may have modified the guest filesystem;
      * exit only calls kbox_lkl_sync() when this is set. */
     int lkl_fs_dirty;
+    /* Worker-only fast path: read regular LKL files directly instead of
+     * materializing a per-open host memfd shadow. */
+    int no_read_shadow;
     /* Last consumed sequence in the process-shared path journal (shared LKL). */
     uint64_t shared_path_journal_seq;
     unsigned path_translation_generation;
@@ -476,6 +479,8 @@ int kbox_syscall_request_init_from_regs(struct kbox_syscall_request *out,
                                         uint64_t cookie,
                                         const struct kbox_syscall_regs *regs,
                                         const struct kbox_guest_mem *guest_mem);
+void kbox_dispatch_lock_enter(void);
+void kbox_dispatch_lock_exit(void);
 int kbox_dispatch_prepare_request_ctx(struct kbox_supervisor_ctx *ctx,
                                       const struct kbox_syscall_request *req);
 struct kbox_dispatch kbox_dispatch_syscall(struct kbox_supervisor_ctx *ctx,

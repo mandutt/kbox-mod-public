@@ -568,21 +568,10 @@ struct kbox_dispatch forward_clone3(const struct kbox_syscall_request *req,
         return kbox_dispatch_errno(EPERM);
     }
 
-    /* In trap/rewrite mode, block thread creation (CLONE_THREAD).
-     * Multi-threaded guests require --syscall-mode=seccomp.
-     */
-    if ((flags & CLONE_THREAD) && request_uses_trap_signals(req) &&
-        !kbox_lkl_shared_active()) {
-        if (ctx->verbose)
-            fprintf(stderr,
-                    "kbox: clone3 denied: CLONE_THREAD in trap/rewrite mode "
-                    "(pid=%u, use --syscall-mode=seccomp)\n",
-                    kbox_syscall_request_pid(req));
-        return kbox_dispatch_errno(EPERM);
-    }
-
+    /* CLONE_THREAD is allowed in in-process trap/rewrite mode now. */
     /* A process clone is a fork; the in-process runtimes cannot host the child. */
-    if (request_uses_trap_signals(req) && !kbox_lkl_shared_active()) {
+    if (request_uses_trap_signals(req) && !kbox_lkl_shared_active() &&
+        !(flags & CLONE_THREAD)) {
         if (ctx->verbose)
             fprintf(stderr,
                     "kbox: clone3 denied: fork is unsupported in trap/rewrite "
@@ -660,12 +649,10 @@ struct kbox_dispatch forward_clone3(const struct kbox_syscall_request *req,
     if (flags & CLONE_THREAD)
         kbox_syscall_trap_note_thread_created();
     struct kbox_dispatch d = kbox_dispatch_continue();
-    if (flags & CLONE_THREAD) {
-        if (kbox_lkl_shared_active() &&
-            (req->source == KBOX_SYSCALL_SOURCE_TRAP ||
-             req->source == KBOX_SYSCALL_SOURCE_REWRITE))
-            d.thread_clone = 1;
-    }
+    if ((flags & CLONE_THREAD) &&
+        (req->source == KBOX_SYSCALL_SOURCE_TRAP ||
+         req->source == KBOX_SYSCALL_SOURCE_REWRITE))
+        d.thread_clone = 1;
     if (!(flags & CLONE_THREAD))
         d.creates_process = 1;
     return d;
