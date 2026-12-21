@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,8 +49,6 @@ struct kbox_unix_slot {
     int has_inode;
 };
 
-static struct kbox_unix_slot g_unix_slots[KBOX_UNIX_SLOT_MAX];
-
 /* Host socket inode -> peer vpid cache.  SCM_RIGHTS passes an accepted
  * shadow socket FD to another process through the host kernel; the receiver
  * has no kbox FD-table entry for the new FD, so SO_PEERCRED must recover the
@@ -64,11 +63,64 @@ struct kbox_inode_peer {
     unsigned long seq;
 };
 
-static struct kbox_inode_peer g_inode_peers[KBOX_INODE_PEERS_MAX];
-static unsigned long g_inode_peer_seq;
+struct kbox_net_shared_meta {
+    struct kbox_unix_slot unix_slots[KBOX_UNIX_SLOT_MAX];
+    struct kbox_inode_peer inode_peers[KBOX_INODE_PEERS_MAX];
+    struct kbox_scm_vfd_entry scm_vfds[KBOX_SCM_VFD_MAX];
+    unsigned long inode_peer_seq;
+    pthread_mutex_t lock;
+};
+
+static struct kbox_net_shared_meta g_net_shared_local;
+static struct kbox_net_shared_meta *g_net_shared;
+
+void kbox_net_shared_init(void)
+{
+    void *p;
+
+    if (g_net_shared)
+        return;
+    p = mmap(NULL, sizeof(*g_net_shared), PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return;
+    memset(p, 0, sizeof(*g_net_shared));
+    g_net_shared = p;
+    {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&g_net_shared->lock, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+}
+
+static void net_shared_unlock_guard(void *unused)
+{
+    (void) unused;
+    if (g_net_shared)
+        pthread_mutex_unlock(&g_net_shared->lock);
+}
+
+#define NET_SHARED_LOCK()                                                   \
+    if (g_net_shared)                                                       \
+        pthread_mutex_lock(&g_net_shared->lock);                            \
+    __attribute__((cleanup(net_shared_unlock_guard))) int                  \
+        _net_shared_guard = 0
+
+#define g_unix_slots \
+    (g_net_shared ? g_net_shared->unix_slots : g_net_shared_local.unix_slots)
+#define g_inode_peers \
+    (g_net_shared ? g_net_shared->inode_peers : g_net_shared_local.inode_peers)
+#define g_inode_peer_seq \
+    (*(g_net_shared ? &g_net_shared->inode_peer_seq : &g_net_shared_local.inode_peer_seq))
+#define KBOX_CTX_SCM_VFDS(c) \
+    (g_net_shared ? g_net_shared->scm_vfds : (c)->scm_vfds)
 
 static void unix_inode_peer_record(int host_fd, pid_t peer_vpid)
 {
+    NET_SHARED_LOCK();
     struct stat st;
     struct kbox_inode_peer *slot = NULL;
     struct kbox_inode_peer *oldest = NULL;
@@ -101,6 +153,7 @@ static void unix_inode_peer_record(int host_fd, pid_t peer_vpid)
 
 static pid_t unix_inode_peer_lookup(dev_t dev, ino_t ino)
 {
+    NET_SHARED_LOCK();
     for (int i = 0; i < KBOX_INODE_PEERS_MAX; i++) {
         struct kbox_inode_peer *p = &g_inode_peers[i];
         if (p->used && p->dev == dev && p->ino == ino) {
@@ -119,6 +172,7 @@ static void unix_slot_clear(struct kbox_unix_slot *s)
 
 static struct kbox_unix_slot *unix_slot_for_fd(long lkl_fd, int create)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *free_slot = NULL;
 
     for (int i = 0; i < KBOX_UNIX_SLOT_MAX; i++) {
@@ -137,6 +191,7 @@ static struct kbox_unix_slot *unix_slot_for_fd(long lkl_fd, int create)
 
 static void unix_slot_reset_fd(long lkl_fd)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *s = unix_slot_for_fd(lkl_fd, 0);
     if (s)
         unix_slot_clear(s);
@@ -178,6 +233,7 @@ static void unix_slot_bind(long lkl_fd,
                            unsigned int pathlen,
                            pid_t owner_vpid)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *s = NULL;
 
     if (pathlen == 0)
@@ -208,6 +264,7 @@ static void unix_slot_connect(long client_lkl,
                               pid_t client_vpid,
                               pid_t client_real)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *listener = NULL;
     struct kbox_unix_slot *client;
 
@@ -260,6 +317,7 @@ static void unix_slot_connect_abort(long client_lkl,
                                     pid_t client_vpid,
                                     pid_t client_real)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *s = unix_slot_for_fd(client_lkl, 0);
     pid_t token = client_vpid > 0
                       ? client_vpid
@@ -289,6 +347,7 @@ static void unix_slot_accept(long listener_lkl,
                              long new_lkl,
                              pid_t server_vpid)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *listener = unix_slot_for_fd(listener_lkl, 0);
     struct kbox_unix_slot *accepted;
     pid_t peer = 0;
@@ -321,12 +380,14 @@ static void unix_slot_accept(long listener_lkl,
 
 static pid_t unix_slot_peer(long lkl_fd)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *s = unix_slot_for_fd(lkl_fd, 0);
     return s ? s->peer_vpid : 0;
 }
 
 static pid_t unix_slot_peer_real(long lkl_fd)
 {
+    NET_SHARED_LOCK();
     struct kbox_unix_slot *s = unix_slot_for_fd(lkl_fd, 0);
     return s ? s->peer_real : 0;
 }
@@ -336,6 +397,7 @@ static pid_t unix_slot_peer_real(long lkl_fd)
  * identity (dup'ed file descriptions share the sockfs inode). */
 static void unix_slot_record_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
 {
+    NET_SHARED_LOCK();
     struct kbox_lkl_stat st;
     struct kbox_unix_slot *s;
 
@@ -355,6 +417,7 @@ static void unix_slot_record_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
 
 static pid_t unix_slot_peer_inode(struct kbox_supervisor_ctx *ctx, long lkl_fd)
 {
+    NET_SHARED_LOCK();
     struct kbox_lkl_stat st;
     uint64_t dev, ino;
 
@@ -400,7 +463,11 @@ static pid_t unix_real_to_vpid(const struct kbox_supervisor_ctx *ctx,
     if (real == ctx->child_pid)
         return 1;
     vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), real);
-    return vpid > 0 ? vpid : 0;
+    if (vpid > 0)
+        return vpid;
+    if (KBOX_CTX_VPID(ctx)->root_real <= 0)
+        return real;
+    return 0;
 }
 
 /* Shadow socket design:
@@ -658,26 +725,41 @@ static struct kbox_dispatch forward_accept_common(
     if (!ready) {
         long fl = kbox_lkl_fcntl(ctx->sysnrs, lkl_fd, 3 /* F_GETFL */, 0);
         int nonblock = (fl >= 0 && ((unsigned long) fl & 04000 /* O_NONBLOCK */));
-        if (allow_defer && !nonblock &&
-            req->source == KBOX_SYSCALL_SOURCE_SECCOMP) {
-            for (int pi = 0; pi < KBOX_PENDING_MAX; pi++) {
-                struct kbox_pending_request *pe = &ctx->pending_accepts[pi];
-                if (kbox_pending_begin(pe, req, 0, 0) == 0) {
-                    ctx->pending_accepts_active++;
-                    struct kbox_dispatch def = {
-                        .kind = KBOX_DISPATCH_DEFER,
-                        .val = 0,
-                        .error = 0,
-                    };
-                    return def;
-                }
+        if (!nonblock && req->source != KBOX_SYSCALL_SOURCE_SECCOMP &&
+            kbox_lkl_shared_active()) {
+            /* Shared-LKL rewrite/trap: poll for a queued peer instead of
+             * returning EAGAIN before an in-process sibling connects. */
+            for (int i = 0; i < 5000 && !ready; i++) {
+                usleep(1000);
+                ready = lkl_accept_pending(ctx, lkl_fd);
+                if (ready < 0)
+                    return kbox_dispatch_from_lkl(ready);
             }
         }
-        if (nonblock)
+        if (ready < 0)
+            return kbox_dispatch_from_lkl(ready);
+        if (!ready) {
+            if (allow_defer && !nonblock &&
+                req->source == KBOX_SYSCALL_SOURCE_SECCOMP) {
+                for (int pi = 0; pi < KBOX_PENDING_MAX; pi++) {
+                    struct kbox_pending_request *pe = &ctx->pending_accepts[pi];
+                    if (kbox_pending_begin(pe, req, 0, 0) == 0) {
+                        ctx->pending_accepts_active++;
+                        struct kbox_dispatch def = {
+                            .kind = KBOX_DISPATCH_DEFER,
+                            .val = 0,
+                            .error = 0,
+                        };
+                        return def;
+                    }
+                }
+            }
+            if (nonblock)
+                return kbox_dispatch_errno(EAGAIN);
+            /* rewrite/trap dispatch inline and cannot complete a deferred accept;
+             * do not return 0 (which would look like fd 0) for a pending socket. */
             return kbox_dispatch_errno(EAGAIN);
-        /* rewrite/trap dispatch inline and cannot complete a deferred accept;
-         * do not return 0 (which would look like fd 0) for a pending socket. */
-        return kbox_dispatch_errno(EAGAIN);
+        }
     }
 
     long flags = is_accept4 ? to_c_long_arg(kbox_syscall_request_arg(req, 3))
@@ -714,6 +796,8 @@ static struct kbox_dispatch forward_accept_common(
     if (unix_slot_peer(new_lkl) <= 0) {
         pid_t pr = unix_slot_peer_real(new_lkl);
         pid_t pv = unix_real_to_vpid(ctx, pr);
+        if (pv <= 0 && req->source != KBOX_SYSCALL_SOURCE_SECCOMP)
+            pv = pr;
         if (pv > 0)
             unix_inode_peer_record(sp[1], pv);
     }
@@ -1094,8 +1178,12 @@ struct kbox_dispatch forward_getsockopt(const struct kbox_syscall_request *req,
             known_peer = unix_slot_peer_inode(ctx, lkl_fd);
         if (known_peer <= 0) {
             pid_t pr = unix_slot_peer_real(lkl_fd);
-            if (pr > 0)
+            if (pr > 0) {
                 known_peer = unix_real_to_vpid(ctx, pr);
+                if (known_peer <= 0 &&
+                    req->source != KBOX_SYSCALL_SOURCE_SECCOMP)
+                    known_peer = pr;
+            }
         }
         if (kbox_net_debug_enabled())
             fprintf(stderr, "NETDBG peercred lkl=%ld known=%d raw=", lkl_fd,
@@ -1630,7 +1718,7 @@ static int scm_vfd_store(struct kbox_supervisor_ctx *ctx, int holder,
         return -errno;
     int slot = -1;
     for (int i = 0; i < KBOX_SCM_VFD_MAX; i++) {
-        if (!ctx->scm_vfds[i].used) {
+        if (!KBOX_CTX_SCM_VFDS(ctx)[i].used) {
             slot = i;
             break;
         }
@@ -1638,13 +1726,13 @@ static int scm_vfd_store(struct kbox_supervisor_ctx *ctx, int holder,
     if (slot < 0) {
         /* Bound stale entries (e.g. undelivered SCM_RIGHTS messages). */
         slot = 0;
-        if (ctx->scm_vfds[slot].lkl_fd >= 0)
-            (void) kbox_lkl_close(ctx->sysnrs, ctx->scm_vfds[slot].lkl_fd);
+        if (KBOX_CTX_SCM_VFDS(ctx)[slot].lkl_fd >= 0)
+            (void) kbox_lkl_close(ctx->sysnrs, KBOX_CTX_SCM_VFDS(ctx)[slot].lkl_fd);
     }
-    ctx->scm_vfds[slot].dev = (uint64_t) st.st_dev;
-    ctx->scm_vfds[slot].ino = (uint64_t) st.st_ino;
-    ctx->scm_vfds[slot].lkl_fd = lkl_fd;
-    ctx->scm_vfds[slot].used = 1;
+    KBOX_CTX_SCM_VFDS(ctx)[slot].dev = (uint64_t) st.st_dev;
+    KBOX_CTX_SCM_VFDS(ctx)[slot].ino = (uint64_t) st.st_ino;
+    KBOX_CTX_SCM_VFDS(ctx)[slot].lkl_fd = lkl_fd;
+    KBOX_CTX_SCM_VFDS(ctx)[slot].used = 1;
     return 0;
 }
 
@@ -1654,12 +1742,12 @@ static long scm_vfd_take(struct kbox_supervisor_ctx *ctx, int fd)
     if (fstat(fd, &st) != 0)
         return -1;
     for (int i = 0; i < KBOX_SCM_VFD_MAX; i++) {
-        if (ctx->scm_vfds[i].used &&
-            ctx->scm_vfds[i].dev == (uint64_t) st.st_dev &&
-            ctx->scm_vfds[i].ino == (uint64_t) st.st_ino) {
-            long lkl = ctx->scm_vfds[i].lkl_fd;
-            ctx->scm_vfds[i].used = 0;
-            ctx->scm_vfds[i].lkl_fd = -1;
+        if (KBOX_CTX_SCM_VFDS(ctx)[i].used &&
+            KBOX_CTX_SCM_VFDS(ctx)[i].dev == (uint64_t) st.st_dev &&
+            KBOX_CTX_SCM_VFDS(ctx)[i].ino == (uint64_t) st.st_ino) {
+            long lkl = KBOX_CTX_SCM_VFDS(ctx)[i].lkl_fd;
+            KBOX_CTX_SCM_VFDS(ctx)[i].used = 0;
+            KBOX_CTX_SCM_VFDS(ctx)[i].lkl_fd = -1;
             return lkl;
         }
     }

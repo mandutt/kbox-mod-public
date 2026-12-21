@@ -24,5 +24,7 @@ int kbox_net_is_active(void);
 int kbox_net_pool_count(void);
 int kbox_net_register_socket(int lkl_fd, int supervisor_fd, int sock_type);
 void kbox_net_deregister_socket(int lkl_fd);
+/* Allocate MAP_SHARED AF_UNIX/peercred metadata before in-process guest fork. */
+void kbox_net_shared_init(void);
 
 #endif /* KBOX_NET_H */

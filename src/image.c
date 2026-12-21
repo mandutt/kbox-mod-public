@@ -733,6 +733,7 @@ static void init_launch_ctx(struct kbox_supervisor_ctx *ctx,
                             const struct kbox_host_nrs *host_nrs,
                             struct kbox_web_ctx *web_ctx)
 {
+    kbox_net_shared_init();
     kbox_fd_table_init(fd_table);
     for (int i = 0; i < 3; i++)
         kbox_fd_table_insert_at(fd_table, i, KBOX_LKL_FD_SHADOW_ONLY, 0);
