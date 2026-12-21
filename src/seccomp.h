@@ -230,6 +230,8 @@ struct kbox_supervisor_ctx {
     const struct kbox_host_nrs *host_nrs;
     struct kbox_fd_table *fd_table;
     struct kbox_proc_fd_tables proc_fd;
+    /* Workers share the main supervisor proc_fd registry via this pointer. */
+    struct kbox_proc_fd_tables *shared_proc_fd;
     int listener_fd;
     int proc_self_fd_dirfd;
     int proc_mem_fd;
@@ -350,6 +352,8 @@ struct kbox_supervisor_ctx {
 
     /* Real host PID <-> guest virtual PID namespace table (seccomp mode). */
     struct kbox_vpid_table vpid;
+    /* Workers share the main supervisor vpid table via this pointer. */
+    struct kbox_vpid_table *shared_vpid;
 
 #define KBOX_VPROC_DIR_MAX 16
     struct kbox_vproc_dir_state {
@@ -379,6 +383,10 @@ struct kbox_supervisor_ctx {
         int used;
     } scm_vfds[KBOX_SCM_VFD_MAX];
 };
+#define KBOX_CTX_VPID(c) \
+    ((c)->shared_vpid ? (c)->shared_vpid : &(c)->vpid)
+#define KBOX_CTX_PROC_FD(c) \
+    ((c)->shared_proc_fd ? (c)->shared_proc_fd : &(c)->proc_fd)
 
 static inline enum kbox_guest_mem_backend kbox_guest_mem_backend_from_ops(
     const struct kbox_guest_mem_ops *ops)

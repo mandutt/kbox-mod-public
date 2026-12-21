@@ -385,7 +385,7 @@ static pid_t unix_req_vpid(const struct kbox_supervisor_ctx *ctx,
         return 0;
     if (real == ctx->child_pid)
         return 1;
-    vpid = kbox_vpid_vpid_for_real(&ctx->vpid, real);
+    vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), real);
     return vpid > 0 ? vpid : 0;
 }
 
@@ -399,7 +399,7 @@ static pid_t unix_real_to_vpid(const struct kbox_supervisor_ctx *ctx,
         return 0;
     if (real == ctx->child_pid)
         return 1;
-    vpid = kbox_vpid_vpid_for_real(&ctx->vpid, real);
+    vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), real);
     return vpid > 0 ? vpid : 0;
 }
 
@@ -805,9 +805,9 @@ struct kbox_dispatch kbox_dispatch_complete_pending_accept(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (ctx->proc_fd.initialized) {
+    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
         struct kbox_fd_table *pt =
-            kbox_proc_fd_for(&ctx->proc_fd, r.pid, ctx->sysnrs);
+            kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
             return kbox_dispatch_errno(ENOMEM);
         ctx->fd_table = pt;
@@ -921,7 +921,7 @@ static pid_t kbox_peercred_vpid_for_real(const struct kbox_supervisor_ctx *ctx,
         return 0;
     if (real == ctx->child_pid)
         return 1;
-    vpid = kbox_vpid_vpid_for_real(&ctx->vpid, real);
+    vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), real);
     return vpid > 0 ? vpid : 0;
 }
 
@@ -2638,9 +2638,9 @@ struct kbox_dispatch kbox_dispatch_complete_pending_recvmsg(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (ctx->proc_fd.initialized) {
+    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
         struct kbox_fd_table *pt =
-            kbox_proc_fd_for(&ctx->proc_fd, r.pid, ctx->sysnrs);
+            kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
             return kbox_dispatch_errno(EBADF);
         ctx->fd_table = pt;

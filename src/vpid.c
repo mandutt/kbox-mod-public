@@ -6,12 +6,15 @@
 
 #include "vpid.h"
 
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static pthread_mutex_t g_vpid_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int vpid_read_file(const char *path, char *buf, size_t cap)
 {
@@ -209,7 +212,7 @@ void kbox_vpid_init(struct kbox_vpid_table *table, pid_t root_real)
     (void) kbox_vpid_add(table, root_real, 1, 0);
 }
 
-pid_t kbox_vpid_alloc(struct kbox_vpid_table *table)
+pid_t vpid_alloc_locked(struct kbox_vpid_table *table)
 {
     unsigned used = 0;
 
@@ -233,7 +236,7 @@ pid_t kbox_vpid_alloc(struct kbox_vpid_table *table)
     return 0;
 }
 
-int kbox_vpid_add(struct kbox_vpid_table *table,
+int vpid_add_locked(struct kbox_vpid_table *table,
                   pid_t real,
                   pid_t vpid,
                   pid_t ppid_vpid)
@@ -271,7 +274,7 @@ int kbox_vpid_add(struct kbox_vpid_table *table,
     return -ENOSPC;
 }
 
-int kbox_vpid_set_ppid(struct kbox_vpid_table *table,
+int vpid_set_ppid_locked(struct kbox_vpid_table *table,
                        pid_t vpid,
                        pid_t ppid_vpid)
 {
@@ -286,7 +289,7 @@ int kbox_vpid_set_ppid(struct kbox_vpid_table *table,
     return 0;
 }
 
-pid_t kbox_vpid_vpid_for_real(const struct kbox_vpid_table *table, pid_t real)
+pid_t vpid_vpid_for_real_locked(const struct kbox_vpid_table *table, pid_t real)
 {
     int i;
 
@@ -298,7 +301,7 @@ pid_t kbox_vpid_vpid_for_real(const struct kbox_vpid_table *table, pid_t real)
     return 0;
 }
 
-pid_t kbox_vpid_real_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
+pid_t vpid_real_for_vpid_locked(const struct kbox_vpid_table *table, pid_t vpid)
 {
     int i;
 
@@ -310,7 +313,7 @@ pid_t kbox_vpid_real_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
     return 0;
 }
 
-pid_t kbox_vpid_ppid_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
+pid_t vpid_ppid_for_vpid_locked(const struct kbox_vpid_table *table, pid_t vpid)
 {
     int i;
 
@@ -322,7 +325,7 @@ pid_t kbox_vpid_ppid_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
     return 0;
 }
 
-int kbox_vpid_remove_vpid(struct kbox_vpid_table *table, pid_t vpid)
+int vpid_remove_vpid_locked(struct kbox_vpid_table *table, pid_t vpid)
 {
     int i;
 
@@ -336,7 +339,7 @@ int kbox_vpid_remove_vpid(struct kbox_vpid_table *table, pid_t vpid)
     return 0;
 }
 
-int kbox_vpid_remove_real(struct kbox_vpid_table *table, pid_t real)
+int vpid_remove_real_locked(struct kbox_vpid_table *table, pid_t real)
 {
     int i;
 
@@ -350,7 +353,7 @@ int kbox_vpid_remove_real(struct kbox_vpid_table *table, pid_t real)
     return 0;
 }
 
-pid_t kbox_vpid_reap_real(struct kbox_vpid_table *table, pid_t real)
+pid_t vpid_reap_real_locked(struct kbox_vpid_table *table, pid_t real)
 {
     int i;
     pid_t vpid;
@@ -368,7 +371,7 @@ pid_t kbox_vpid_reap_real(struct kbox_vpid_table *table, pid_t real)
     return vpid;
 }
 
-unsigned kbox_vpid_count(const struct kbox_vpid_table *table)
+unsigned vpid_count_locked(const struct kbox_vpid_table *table)
 {
     unsigned n = 0;
 
@@ -377,4 +380,96 @@ unsigned kbox_vpid_count(const struct kbox_vpid_table *table)
     for (int i = 0; i < KBOX_VPID_MAX; i++)
         n += table->entries[i].used ? 1u : 0u;
     return n;
+}
+
+pid_t kbox_vpid_alloc(struct kbox_vpid_table *table)
+{
+    pid_t r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_alloc_locked(table);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+int kbox_vpid_add(struct kbox_vpid_table *table, pid_t real, pid_t vpid,
+                  pid_t ppid_vpid)
+{
+    int r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_add_locked(table, real, vpid, ppid_vpid);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+int kbox_vpid_set_ppid(struct kbox_vpid_table *table, pid_t vpid,
+                       pid_t ppid_vpid)
+{
+    int r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_set_ppid_locked(table, vpid, ppid_vpid);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+pid_t kbox_vpid_vpid_for_real(const struct kbox_vpid_table *table, pid_t real)
+{
+    pid_t r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_vpid_for_real_locked(table, real);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+pid_t kbox_vpid_real_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
+{
+    pid_t r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_real_for_vpid_locked(table, vpid);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+pid_t kbox_vpid_ppid_for_vpid(const struct kbox_vpid_table *table, pid_t vpid)
+{
+    pid_t r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_ppid_for_vpid_locked(table, vpid);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+int kbox_vpid_remove_vpid(struct kbox_vpid_table *table, pid_t vpid)
+{
+    int r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_remove_vpid_locked(table, vpid);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+int kbox_vpid_remove_real(struct kbox_vpid_table *table, pid_t real)
+{
+    int r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_remove_real_locked(table, real);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+pid_t kbox_vpid_reap_real(struct kbox_vpid_table *table, pid_t real)
+{
+    pid_t r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_reap_real_locked(table, real);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
+}
+
+unsigned kbox_vpid_count(const struct kbox_vpid_table *table)
+{
+    unsigned r;
+    pthread_mutex_lock(&g_vpid_lock);
+    r = vpid_count_locked(table);
+    pthread_mutex_unlock(&g_vpid_lock);
+    return r;
 }

@@ -371,7 +371,7 @@ static void ptrace_tid_remove(struct kbox_supervisor_ctx *ctx, pid_t tid)
         ctx->ptrace_keepalive_until_ms = 0;
         ctx->ptrace_pending_stop_count = 0;
         ctx->ptrace_pending_child_count = 0;
-        kbox_proc_fd_set_preserve_dead(&ctx->proc_fd, 0);
+        kbox_proc_fd_set_preserve_dead(KBOX_CTX_PROC_FD(ctx), 0);
     }
 }
 
@@ -448,7 +448,7 @@ static int ptrace_attach_target(struct kbox_supervisor_ctx *ctx, pid_t pid)
         return -1;
     ctx->ptrace_active = 1;
     ptrace_touch_keepalive(ctx);
-    kbox_proc_fd_set_preserve_dead(&ctx->proc_fd, 1);
+    kbox_proc_fd_set_preserve_dead(KBOX_CTX_PROC_FD(ctx), 1);
     if (ptrace_debug_enabled())
         fprintf(stderr, "kbox: ptrace fork tracking attached tgid=%d tids=%d\n",
                 (int) tgid, attached);
@@ -494,22 +494,22 @@ static void supervise_vpid_note_new_child(pid_t child, void *opaque)
     vpid_env = getenv("KBOX_VPID");
     if (vpid_env && strcmp(vpid_env, "0") == 0)
         return;
-    if (kbox_vpid_vpid_for_real(&ctx->vpid, child) > 0)
+    if (kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), child) > 0)
         return;
     parent_tgid = ctx->fd_table ? ctx->fd_table->tgid : 0;
     parent_vpid = parent_tgid > 0
-                      ? kbox_vpid_vpid_for_real(&ctx->vpid, parent_tgid)
+                      ? kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), parent_tgid)
                       : 0;
     if (parent_vpid <= 0 && parent_tgid == ctx->child_pid)
         parent_vpid = 1;
     if (parent_vpid <= 0)
-        parent_vpid = kbox_vpid_vpid_for_real(&ctx->vpid, ctx->child_pid);
+        parent_vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), ctx->child_pid);
     if (parent_vpid <= 0)
         return;
-    vpid = kbox_vpid_alloc(&ctx->vpid);
+    vpid = kbox_vpid_alloc(KBOX_CTX_VPID(ctx));
     if (vpid <= 0)
         return;
-    (void) kbox_vpid_add(&ctx->vpid, child, vpid, parent_vpid);
+    (void) kbox_vpid_add(KBOX_CTX_VPID(ctx), child, vpid, parent_vpid);
 }
 
 /* ---- SECCOMP_USER_NOTIF_FLAG_RESULT (RFC) support ---------------------
@@ -607,12 +607,12 @@ static void supervise_handle_result_record(struct kbox_supervisor_ctx *ctx,
     pid_t child = (pid_t) res.child_pid;
     supervise_vpid_note_new_child(child, ctx);
     if (parent_tgid > 0) {
-        int created = kbox_proc_fd_clone_from(&ctx->proc_fd, parent_tgid,
+        int created = kbox_proc_fd_clone_from(KBOX_CTX_PROC_FD(ctx), parent_tgid,
                                               child, ctx->sysnrs);
         if (!created && ctx->sysnrs)
-            (void) kbox_proc_fd_for(&ctx->proc_fd, child, ctx->sysnrs);
+            (void) kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), child, ctx->sysnrs);
     } else if (ctx->sysnrs) {
-        (void) kbox_proc_fd_for(&ctx->proc_fd, child, ctx->sysnrs);
+        (void) kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), child, ctx->sysnrs);
     }
     close(pfd);
 }
@@ -883,7 +883,7 @@ static void ptrace_note_new_child_stop(struct kbox_supervisor_ctx *ctx,
             ctgid = pid;
         ptrace_tid_add(ctx, pid, ctgid);
         if (ctgid == pid)
-            created = kbox_proc_fd_clone_from(&ctx->proc_fd, parent_tgid, pid,
+            created = kbox_proc_fd_clone_from(KBOX_CTX_PROC_FD(ctx), parent_tgid, pid,
                                               ctx->sysnrs);
         ptrace_pending_fork_take(ctx, parent_tgid);
         ptrace_child_parent_add(ctx, pid, parent_tgid);
@@ -964,7 +964,7 @@ static int ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
         (void) ptrace_pending_fork_take(ctx, ptgid);
         return 0;
     }
-    created = kbox_proc_fd_clone_from(&ctx->proc_fd, ptgid, newpid,
+    created = kbox_proc_fd_clone_from(KBOX_CTX_PROC_FD(ctx), ptgid, newpid,
                                       ctx->sysnrs);
     (void) ptrace_pending_fork_take(ctx, ptgid);
     if (ptrace_debug_enabled())
@@ -1533,33 +1533,22 @@ static int mt_worker_can_handle(struct kbox_mt_worker *w,
         nr == h->stat || nr == h->lstat || nr == h->statx)
         return 1;
     if (nr == h->fstat)
-        return mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
+        return 0;
     if (nr == h->open || nr == h->openat) {
         int fi = (nr == h->open) ? 1 : 2;
-        long flags = (long) kbox_syscall_request_arg(req, (size_t) fi);
-        if ((flags & O_ACCMODE) != O_RDONLY)
+        long fd_flags = (long) kbox_syscall_request_arg(req, (size_t) fi);
+        if ((fd_flags & O_ACCMODE) != O_RDONLY)
             return 0;
-        if (flags & (O_CREAT | O_TRUNC | O_APPEND
+        if (fd_flags & (O_CREAT | O_TRUNC | O_APPEND
 #ifdef O_TMPFILE
-                     | O_TMPFILE
+                         | O_TMPFILE
 #endif
-                     | O_PATH))
+                         | O_PATH))
             return 0;
         return 1;
     }
-    if (nr == h->close) {
-        int ok = mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
-        if (!ok && mt_debug_enabled()) {
-            long fd = (long) kbox_syscall_request_arg(req, 0);
-            struct kbox_fd_entry *e = kbox_fd_table_entry(w->wctx->fd_table, fd);
-            fprintf(stderr, "MTDBG close-unsafe fd=%ld lkl=%ld e=%p host=%ld sp=%d sup=%d tty=%d listen=%d wb=%d life=%d\n",
-                    fd, kbox_fd_table_get_lkl(w->wctx->fd_table, fd), (void*)e,
-                    e?e->host_fd:-99, e?e->shadow_sp:-99, e?e->sup_fd:-99,
-                    e?e->lkl_tty:-1, e?e->listening:-1, e?e->shadow_writeback:-1,
-                    e?(int)e->lifecycle:-1);
-        }
-        return ok;
-    }
+    if (nr == h->close)
+        return 0;
     if (nr == h->read || nr == h->pread64)
         return mt_fd_safe(w, (long) kbox_syscall_request_arg(req, 0), 1);
     if (nr == h->write || nr == h->pwrite64)
@@ -1723,7 +1712,8 @@ static void mt_start(struct kbox_mt_state *mt,
             goto fail;
         }
         *w->wctx = *ctx;
-        w->wctx->proc_fd.initialized = 0;
+        w->wctx->shared_vpid = &ctx->vpid;
+        w->wctx->shared_proc_fd = KBOX_CTX_PROC_FD(ctx);
         w->wctx->fd_table = ctx->fd_table;
         w->wctx->web = NULL;
         w->wctx->pending_accepts_active = 0;
@@ -2088,7 +2078,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             traced_fork_recorded = 1;
         }
         int fork_candidate = (d.kind == KBOX_DISPATCH_CONTINUE &&
-                              d.creates_process && ctx->proc_fd.initialized &&
+                              d.creates_process && KBOX_CTX_PROC_FD(ctx)->initialized &&
                               ctx->sysnrs &&
                               req.source == KBOX_SYSCALL_SOURCE_SECCOMP &&
                               ctx->fd_table && ctx->fd_table->tgid > 0 &&
@@ -2101,7 +2091,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
                  KBOX_NOTIF_RESULT_PENDING_MAX);
         int result_requested = 0;
         if (fork_candidate && !result_try) {
-            kbox_proc_fd_fork_watch_begin(&ctx->proc_fd, fork_parent_tgid,
+            kbox_proc_fd_fork_watch_begin(KBOX_CTX_PROC_FD(ctx), fork_parent_tgid,
                                           &fork_watch);
             fork_watch_used = 1;
         }
@@ -2125,7 +2115,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
                         strerror(e));
             result_requested = 0;
             if (fork_candidate && !fork_watch_used) {
-                kbox_proc_fd_fork_watch_begin(&ctx->proc_fd, fork_parent_tgid,
+                kbox_proc_fd_fork_watch_begin(KBOX_CTX_PROC_FD(ctx), fork_parent_tgid,
                                               &fork_watch);
                 fork_watch_used = 1;
             }
@@ -2203,7 +2193,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
         }
         if (ret == 0 && fork_watch_used) {
             (void) kbox_proc_fd_fork_watch_wait_cb(
-                &ctx->proc_fd, &fork_watch, ctx->sysnrs, 50,
+                KBOX_CTX_PROC_FD(ctx), &fork_watch, ctx->sysnrs, 50,
                 supervise_vpid_note_new_child, ctx);
             kbox_proc_fd_fork_watch_destroy(&fork_watch);
         }

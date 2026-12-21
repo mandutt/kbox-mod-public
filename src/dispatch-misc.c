@@ -429,7 +429,7 @@ static struct kbox_dispatch kbox_vpid_prctl(
 
     switch (option) {
     case KBOX_PRCTL_VPID_ALLOC:
-        vpid = kbox_vpid_alloc(&ctx->vpid);
+        vpid = kbox_vpid_alloc(KBOX_CTX_VPID(ctx));
         if (vpid <= 0)
             return kbox_dispatch_errno(ENOSPC);
         return kbox_dispatch_value(vpid);
@@ -443,17 +443,17 @@ static struct kbox_dispatch kbox_vpid_prctl(
          * as success so the parent wrapper returns the vpid, not the real
          * pid (otherwise ash keeps the real pid in its job table and spins
          * in waitpid(-1, WNOHANG) on ECHILD). */
-        vpid = kbox_vpid_vpid_for_real(&ctx->vpid, a1);
+        vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), a1);
         if (vpid == a2)
             return kbox_dispatch_value(0);
         if (vpid > 0 && vpid != a2)
             return kbox_dispatch_errno(EEXIST);
-        parent_vpid = kbox_vpid_vpid_for_real(&ctx->vpid, req_pid);
+        parent_vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), req_pid);
         if (!parent_vpid && req_pid != ctx->child_pid) {
             /* Threaded callers have a TID distinct from the registered TGID;
              * only pay for /proc/<pid>/status when the TID is not mapped. */
             (void) kbox_vpid_host_tgid(req_pid, &caller_tgid);
-            parent_vpid = kbox_vpid_vpid_for_real(&ctx->vpid, caller_tgid);
+            parent_vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), caller_tgid);
         }
         if (!parent_vpid && caller_tgid == ctx->child_pid)
             parent_vpid = 1;
@@ -461,7 +461,7 @@ static struct kbox_dispatch kbox_vpid_prctl(
             return kbox_dispatch_errno(EPERM);
         if (!kbox_vpid_host_ppid(a1, &host_pp) || host_pp != caller_tgid)
             return kbox_dispatch_errno(EPERM);
-        ret = kbox_vpid_add(&ctx->vpid, a1, a2, parent_vpid);
+        ret = kbox_vpid_add(KBOX_CTX_VPID(ctx), a1, a2, parent_vpid);
         if (ret < 0)
             return kbox_dispatch_errno(-ret);
         return kbox_dispatch_value(0);
@@ -475,27 +475,27 @@ static struct kbox_dispatch kbox_vpid_prctl(
             return kbox_dispatch_errno(EPERM);
         if (req_pid != ctx->child_pid && a1 == 1)
             return kbox_dispatch_errno(EPERM);
-        vpid = kbox_vpid_vpid_for_real(&ctx->vpid, req_pid);
+        vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), req_pid);
         if (vpid > 0 && vpid != a1)
             return kbox_dispatch_errno(EEXIST);
-        real = kbox_vpid_real_for_vpid(&ctx->vpid, a1);
+        real = kbox_vpid_real_for_vpid(KBOX_CTX_VPID(ctx), a1);
         if (real > 0 && real != req_pid)
             return kbox_dispatch_errno(EEXIST);
         parent_vpid = a2;
         if (parent_vpid <= 0) {
             if (kbox_vpid_host_ppid(req_pid, &host_pp) && host_pp > 0) {
-                parent_vpid = kbox_vpid_vpid_for_real(&ctx->vpid, host_pp);
+                parent_vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), host_pp);
                 if (!parent_vpid) {
                     pid_t host_tgid = host_pp;
                     (void) kbox_vpid_host_tgid(host_pp, &host_tgid);
                     parent_vpid =
-                        kbox_vpid_vpid_for_real(&ctx->vpid, host_tgid);
+                        kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), host_tgid);
                 }
             }
             if (parent_vpid <= 0)
                 parent_vpid = 1;
         }
-        ret = kbox_vpid_add(&ctx->vpid, req_pid, a1, parent_vpid);
+        ret = kbox_vpid_add(KBOX_CTX_VPID(ctx), req_pid, a1, parent_vpid);
         if (ret < 0)
             return kbox_dispatch_errno(-ret);
         return kbox_dispatch_value(0);
@@ -503,11 +503,11 @@ static struct kbox_dispatch kbox_vpid_prctl(
     case KBOX_PRCTL_VPID_GET_SELF:
         if (req_pid == ctx->child_pid)
             return kbox_dispatch_value(1);
-        vpid = kbox_vpid_vpid_for_real(&ctx->vpid, req_pid);
+        vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), req_pid);
         if (!vpid) {
             caller_tgid = req_pid;
             if (kbox_vpid_host_tgid(req_pid, &caller_tgid))
-                vpid = kbox_vpid_vpid_for_real(&ctx->vpid, caller_tgid);
+                vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), caller_tgid);
         }
         if (vpid > 0)
             return kbox_dispatch_value(vpid);
@@ -516,9 +516,9 @@ static struct kbox_dispatch kbox_vpid_prctl(
         pid_t pp = 0;
         if (req_pid == ctx->child_pid)
             return kbox_dispatch_value(0);
-        vpid = kbox_vpid_vpid_for_real(&ctx->vpid, req_pid);
+        vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), req_pid);
         if (vpid > 0) {
-            pp = kbox_vpid_ppid_for_vpid(&ctx->vpid, vpid);
+            pp = kbox_vpid_ppid_for_vpid(KBOX_CTX_VPID(ctx), vpid);
             if (pp > 0)
                 return kbox_dispatch_value(pp);
         }
@@ -526,9 +526,9 @@ static struct kbox_dispatch kbox_vpid_prctl(
             pid_t host_tgid = pp;
             pid_t mapped;
             (void) kbox_vpid_host_tgid(pp, &host_tgid);
-            mapped = kbox_vpid_vpid_for_real(&ctx->vpid, pp);
+            mapped = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), pp);
             if (!mapped)
-                mapped = kbox_vpid_vpid_for_real(&ctx->vpid, host_tgid);
+                mapped = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), host_tgid);
             if (mapped > 0)
                 return kbox_dispatch_value(mapped);
             if (pp == ctx->child_pid || pp == getpid())
@@ -539,7 +539,7 @@ static struct kbox_dispatch kbox_vpid_prctl(
     case KBOX_PRCTL_VPID_TRANSLATE:
         if (a1 <= 0)
             return kbox_dispatch_errno(ESRCH);
-        real = kbox_vpid_real_for_vpid(&ctx->vpid, a1);
+        real = kbox_vpid_real_for_vpid(KBOX_CTX_VPID(ctx), a1);
         if (real <= 0 && a1 == 1)
             real = ctx->child_pid;
         if (real <= 0)
@@ -548,7 +548,7 @@ static struct kbox_dispatch kbox_vpid_prctl(
     case KBOX_PRCTL_VPID_REVERSE:
         if (a1 <= 0)
             return kbox_dispatch_errno(ESRCH);
-        vpid = kbox_vpid_vpid_for_real(&ctx->vpid, a1);
+        vpid = kbox_vpid_vpid_for_real(KBOX_CTX_VPID(ctx), a1);
         if (vpid <= 0 && a1 == ctx->child_pid)
             vpid = 1;
         if (vpid <= 0)
@@ -557,13 +557,13 @@ static struct kbox_dispatch kbox_vpid_prctl(
     case KBOX_PRCTL_VPID_UNREGISTER:
         if (a1 <= 1)
             return kbox_dispatch_errno(EPERM);
-        if (kbox_vpid_remove_vpid(&ctx->vpid, a1) < 0)
+        if (kbox_vpid_remove_vpid(KBOX_CTX_VPID(ctx), a1) < 0)
             return kbox_dispatch_errno(ESRCH);
         return kbox_dispatch_value(0);
     case KBOX_PRCTL_VPID_REAP:
         if (a1 <= 0)
             return kbox_dispatch_errno(ESRCH);
-        vpid = kbox_vpid_reap_real(&ctx->vpid, a1);
+        vpid = kbox_vpid_reap_real(KBOX_CTX_VPID(ctx), a1);
         if (vpid <= 0)
             return kbox_dispatch_errno(ESRCH);
         return kbox_dispatch_value(vpid);
@@ -1252,9 +1252,9 @@ struct kbox_dispatch kbox_dispatch_complete_pending_iov(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (ctx->proc_fd.initialized) {
+    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
         struct kbox_fd_table *pt =
-            kbox_proc_fd_for(&ctx->proc_fd, r.pid, ctx->sysnrs);
+            kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
             return kbox_dispatch_errno(EBADF);
         ctx->fd_table = pt;
