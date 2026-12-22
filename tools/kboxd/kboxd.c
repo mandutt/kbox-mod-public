@@ -103,10 +103,8 @@ enum kboxd_job_state {
 };
 
 typedef struct {
-    int active;
     char id[128];
     int client;
-    unsigned char suppress_started;
     enum kboxd_job_state state;
 } job_t;
 
@@ -323,7 +321,8 @@ static void client_flush(client_t *c) {
 /* ---------- jobs ---------- */
 static job_t *find_job(const char *id) {
     for (int i = 0; i < MAX_JOBS; i++)
-        if (g_jobs[i].active && strcmp(g_jobs[i].id, id) == 0) return &g_jobs[i];
+        if (g_jobs[i].state != KBOX_JOB_FREE && strcmp(g_jobs[i].id, id) == 0)
+            return &g_jobs[i];
     return NULL;
 }
 
@@ -331,9 +330,8 @@ static job_t *add_job(const char *id, int client_idx) {
     if (!id || strlen(id) >= sizeof(g_jobs[0].id))
         return NULL;
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (!g_jobs[i].active) {
+        if (g_jobs[i].state == KBOX_JOB_FREE) {
             memset(&g_jobs[i], 0, sizeof(g_jobs[i]));
-            g_jobs[i].active = 1;
             g_jobs[i].state = KBOX_JOB_ACTIVE;
             snprintf(g_jobs[i].id, sizeof(g_jobs[i].id), "%s", id);
             g_jobs[i].client = client_idx;
@@ -356,7 +354,7 @@ static void close_client(int idx) {
     c->state = KBOX_CLIENT_CLOSING;
     /* cancel jobs owned by this client */
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (g_jobs[i].active && g_jobs[i].client == idx) {
+        if (g_jobs[i].state != KBOX_JOB_FREE && g_jobs[i].client == idx) {
             buf_t p = {0};
             bput_str(&p, g_jobs[i].id);
             if (g_kbox_in >= 0) {
@@ -383,7 +381,7 @@ static void fail_all_clients(const char *err) {
         client_t *c = &g_clients[ci];
         if (!c->active) continue;
         for (int ji = 0; ji < MAX_JOBS; ji++) {
-            if (g_jobs[ji].active && g_jobs[ji].client == ci) {
+            if (g_jobs[ji].state != KBOX_JOB_FREE && g_jobs[ji].client == ci) {
                 char payload[512];
                 buf_t b = {0};
                 bput_str(&b, g_jobs[ji].id);
@@ -729,7 +727,8 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
         unsigned char rdy = g_ready ? 1 : 0;
         bput(&p, &rdy, 1);
         uint32_t jobs = 0;
-        for (int i = 0; i < MAX_JOBS; i++) if (g_jobs[i].active) jobs++;
+        for (int i = 0; i < MAX_JOBS; i++)
+        if (g_jobs[i].state != KBOX_JOB_FREE) jobs++;
         bput_u32(&p, jobs);
         uint32_t uptime = (uint32_t)((now_ms() - g_start_ms) / 1000u);
         bput_u32(&p, uptime);
@@ -918,10 +917,8 @@ bdone:
     }
     if (cflags & 2) {
         job_t *nj = find_job(jid);
-        if (nj) {
-            nj->suppress_started = 1;
+        if (nj)
             nj->state = KBOX_JOB_START_SUPPRESSED;
-        }
     }
     int sent;
     if (id[0]) {
@@ -992,11 +989,9 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
         job_t *job = find_job(id);
         if (job) {
             int suppress_started =
-                (type == AG_STARTED && job->suppress_started);
-            if (type == AG_STARTED) {
-                job->suppress_started = 0;
+                (type == AG_STARTED && job->state == KBOX_JOB_START_SUPPRESSED);
+            if (type == AG_STARTED)
                 job->state = KBOX_JOB_RUNNING;
-            }
             if (!suppress_started) {
                 client_t *c = &g_clients[job->client];
                 if (c->active) client_queue_frame(c, type, payload, plen);

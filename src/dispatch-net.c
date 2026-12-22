@@ -913,7 +913,7 @@ struct kbox_dispatch kbox_dispatch_complete_pending_accept(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
@@ -2751,7 +2751,7 @@ struct kbox_dispatch kbox_dispatch_complete_pending_recvmsg(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)

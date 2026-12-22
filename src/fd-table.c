@@ -630,7 +630,7 @@ static void shared_guest_paths_mark_deleted(const char *path)
 
 static void proc_paths_set_resolved(struct kbox_proc_fd_tables *r, int resolved)
 {
-    if (!r || !r->initialized)
+    if (!kbox_proc_fd_ready(r))
         return;
     for (int si = 0; si < r->cap; si++) {
         struct kbox_fd_table *t = r->slots[si].table;
@@ -777,7 +777,7 @@ void kbox_proc_fd_rename_paths(struct kbox_proc_fd_tables *r,
                                const char *new_path)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
+    if (!kbox_proc_fd_ready(r) || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
         shared_guest_paths_rename(old_path, new_path);
@@ -796,7 +796,7 @@ void kbox_proc_fd_exchange_paths(struct kbox_proc_fd_tables *r,
                                  const char *path_b)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
+    if (!kbox_proc_fd_ready(r) || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
         shared_guest_paths_exchange(path_a, path_b);
@@ -861,7 +861,7 @@ void kbox_proc_fd_mark_path_deleted(struct kbox_proc_fd_tables *r,
                                     const char *path)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || !kbox_fd_path_enabled())
+    if (!kbox_proc_fd_ready(r) || !r->slots || !kbox_fd_path_enabled())
         return;
     if (shared_path_pool()) {
         shared_guest_paths_mark_deleted(path);
@@ -922,7 +922,6 @@ static void clear_fd_entry(struct kbox_fd_entry *e)
     e->sup_fd = -1;
     e->shadow_writeback = KBOX_SHADOW_WB_NONE;
     e->shadow_materialization = KBOX_SHADOW_MAT_UNMATERIALIZED;
-    e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
     e->mirror_tty = 0;
     e->listening = 0;
     e->cloexec = 0;
@@ -947,16 +946,6 @@ void kbox_fd_entry_sync_lifecycle(struct kbox_fd_entry *e)
         e->lifecycle = KBOX_FD_LIFECYCLE_SHADOW_SOCKET;
     else
         e->lifecycle = KBOX_FD_LIFECYCLE_VIRTUAL;
-    if (e->lkl_fd == -1 || e->lkl_fd == KBOX_LKL_FD_SHADOW_ONLY)
-        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
-    else if (e->host_fd == KBOX_FD_HOST_SAME_FD_SHADOW)
-        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_SAME_FD;
-    else if (e->host_fd == KBOX_FD_LOCAL_ONLY_SHADOW)
-        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_LOCAL_ONLY;
-    else if (e->host_fd >= 0)
-        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NORMAL;
-    else
-        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
 }
 
 static inline void init_live_entry(struct kbox_fd_entry *e,
@@ -970,7 +959,6 @@ static inline void init_live_entry(struct kbox_fd_entry *e,
     e->sup_fd = -1;
     e->shadow_writeback = KBOX_SHADOW_WB_NONE;
     e->shadow_materialization = KBOX_SHADOW_MAT_UNMATERIALIZED;
-    e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
     e->mirror_tty = mirror_tty;
     e->listening = 0;
     e->cloexec = 0;
@@ -2097,7 +2085,6 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
         fprintf(stderr, "kbox: proc fd table registry allocation failed\n");
         return -1;
     }
-    r->initialized = 1;
     r->registry_state = KBOX_PROC_FD_REGISTRY_INIT;
     if (root_table) {
         root_table->tgid = root_real;
@@ -2117,7 +2104,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
                                        const struct kbox_sysnrs *s)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || r->cap <= 0 ||
+    if (!kbox_proc_fd_ready(r) || !r->slots || r->cap <= 0 ||
         !r->slots[0].table)
         return NULL;
     struct kbox_fd_table *root = r->slots[0].table;
@@ -2244,7 +2231,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
                             const struct kbox_sysnrs *s)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || r->cap <= 0 ||
+    if (!kbox_proc_fd_ready(r) || !r->slots || r->cap <= 0 ||
         parent_tgid <= 0 || child_pid <= 0 || !r->slots[0].table)
         return 0;
     /* Fork paths create child tables through this helper without going
@@ -2320,7 +2307,7 @@ int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
                          const struct kbox_sysnrs *s)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || tgid <= 0)
+    if (!kbox_proc_fd_ready(r) || !r->slots || tgid <= 0)
         return 0;
     size_t n = 0;
     int open_ok = 0;
@@ -2374,7 +2361,7 @@ void kbox_proc_fd_fork_watch_begin(struct kbox_proc_fd_tables *r,
         return;
     memset(w, 0, sizeof(*w));
     w->tgid = tgid;
-    if (!r || !r->initialized || !r->slots || tgid <= 0)
+    if (!kbox_proc_fd_ready(r) || !r->slots || tgid <= 0)
         return;
     int open_ok = 0;
     size_t n = 0;
@@ -2461,7 +2448,7 @@ void kbox_proc_fd_resolve_paths(struct kbox_proc_fd_tables *r,
                                 void *opaque)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized || !r->slots || !fn ||
+    if (!kbox_proc_fd_ready(r) || !r->slots || !fn ||
         !kbox_fd_path_enabled())
         return;
     for (int si = 0; si < r->cap; si++) {
@@ -2497,7 +2484,7 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
                               const struct kbox_sysnrs *s)
 {
     KBOX_FD_WRITE_GUARD;
-    if (!r || !r->initialized)
+    if (!kbox_proc_fd_ready(r))
         return;
     for (int i = r->cap - 1; i >= 0; i--) {
         if (!r->slots[i].table)
@@ -2514,7 +2501,6 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
     r->slots = NULL;
     r->cap = 0;
     r->count = 0;
-    r->initialized = 0;
     r->registry_state = KBOX_PROC_FD_REGISTRY_DESTROYED;
     for (int i = 0; i < 8; i++)
         proc_cache_clear_slot(r, i);

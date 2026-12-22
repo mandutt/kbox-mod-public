@@ -2100,7 +2100,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             traced_fork_recorded = 1;
         }
         int fork_candidate = (d.kind == KBOX_DISPATCH_CONTINUE &&
-                              d.creates_process && KBOX_CTX_PROC_FD(ctx)->initialized &&
+                              d.creates_process && kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) &&
                               ctx->sysnrs &&
                               req.source == KBOX_SYSCALL_SOURCE_SECCOMP &&
                               ctx->fd_table && ctx->fd_table->tgid > 0 &&

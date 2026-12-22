@@ -101,7 +101,6 @@ struct kbox_fd_entry {
                     */
     enum kbox_shadow_writeback_state shadow_writeback; /* writeback lifecycle */
     enum kbox_shadow_materialization_state shadow_materialization;
-    enum kbox_shadow_hostfd_mode shadow_hostfd_mode;
     enum kbox_fd_lifecycle_state lifecycle; /* derived explicit state */
     int mirror_tty;       /* 1 if this FD mirrors a host TTY */
     int lkl_tty;          /* 1 if this LKL FD is a tty (pty) needing deferred I/O */
@@ -110,6 +109,20 @@ struct kbox_fd_entry {
     int opath;            /* 1 if host-passthrough FD must behave as O_PATH */
     pid_t owner_pid;      /* guest pid that created this entry; 0 = unknown */
 };
+
+static inline enum kbox_shadow_hostfd_mode
+kbox_fd_shadow_hostfd_mode(const struct kbox_fd_entry *e)
+{
+    if (!e || e->lkl_fd == -1 || e->lkl_fd == KBOX_LKL_FD_SHADOW_ONLY)
+        return KBOX_SHADOW_HOSTFD_NONE;
+    if (e->host_fd == KBOX_FD_HOST_SAME_FD_SHADOW)
+        return KBOX_SHADOW_HOSTFD_SAME_FD;
+    if (e->host_fd == KBOX_FD_LOCAL_ONLY_SHADOW)
+        return KBOX_SHADOW_HOSTFD_LOCAL_ONLY;
+    if (e->host_fd >= 0)
+        return KBOX_SHADOW_HOSTFD_NORMAL;
+    return KBOX_SHADOW_HOSTFD_NONE;
+}
 
 /* Per-process sparse entry node for mid/high FDs (>=1024). Low FDs 0..1023
  * stay in a fixed array (compact, always present). */
@@ -179,7 +192,6 @@ enum kbox_proc_fd_registry_state {
 };
 
 struct kbox_proc_fd_tables {
-    int initialized;
     enum kbox_proc_fd_registry_state registry_state;
     struct kbox_proc_fd_slots *slots;
     int cap;
@@ -200,6 +212,11 @@ struct kbox_proc_fd_tables {
     int hash_slot[KBOX_PROC_FD_HASH];
     int preserve_dead;
 };
+
+static inline int kbox_proc_fd_ready(const struct kbox_proc_fd_tables *r)
+{
+    return r && r->registry_state == KBOX_PROC_FD_REGISTRY_INIT;
+}
 
 void kbox_fd_table_init(struct kbox_fd_table *t);
 void kbox_fd_entry_sync_lifecycle(struct kbox_fd_entry *e);

@@ -1672,22 +1672,22 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
             }
         }
         time_t last_activity = time(NULL);
-        int life_open = 1;
         keeper_phase = KBOX_KEEPER_SERVING;
         for (;;) {
             (void) waitpid(-1, NULL, WNOHANG);
             struct pollfd pf[2];
-            pf[0].fd = life_open ? life_fd : -1;
+            pf[0].fd = keeper_phase != KBOX_KEEPER_IDLE ? life_fd : -1;
             pf[0].events = POLLIN;
             int nf = 1;
             if (lfd >= 0) { pf[1].fd = lfd; pf[1].events = POLLIN; nf = 2; }
             int pr = poll(pf, (nfds_t) nf, 500);
             if (pr < 0 && errno == EINTR) continue;
             if (pr < 0) break;
-            if (life_open && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (keeper_phase != KBOX_KEEPER_IDLE &&
+                (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
                 char c;
                 ssize_t rn = read(life_fd, &c, 1);
-                if (rn <= 0) { close(life_fd); life_fd = -1; life_open = 0; keeper_phase = KBOX_KEEPER_IDLE; }
+                if (rn <= 0) { close(life_fd); life_fd = -1; keeper_phase = KBOX_KEEPER_IDLE; }
             }
             if (lfd >= 0 && nf == 2 && (pf[1].revents & POLLIN)) {
                 int cfd = accept(lfd, NULL, NULL);
@@ -1909,11 +1909,11 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                     }
                 }
             }
-            if (!life_open && lfd >= 0) {
+            if (keeper_phase == KBOX_KEEPER_IDLE && lfd >= 0) {
                 time_t now = time(NULL);
                 if (now - last_activity >= idle_secs) break;
             }
-            if (!life_open && lfd < 0) break;
+            if (keeper_phase == KBOX_KEEPER_IDLE && lfd < 0) break;
         }
         if (lfd >= 0) { close(lfd); if (sockpath) unlink(sockpath); }
     }

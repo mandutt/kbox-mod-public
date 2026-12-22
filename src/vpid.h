@@ -43,7 +43,6 @@ struct kbox_vpid_entry {
     pid_t vpid;
     pid_t ppid_vpid;
     unsigned long long starttime;
-    unsigned char used;
     enum kbox_vpid_entry_state state;
 };
 

@@ -830,7 +830,7 @@ static void shared_path_event_apply(struct kbox_supervisor_ctx *ctx,
 {
     if (!ctx || !ev)
         return;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         if (ev->op == KBOX_SHARED_PATH_RENAME) {
             if (ev->dest_deleted) {
                 kbox_proc_fd_mark_path_deleted(KBOX_CTX_PROC_FD(ctx), ev->path_b);
@@ -924,7 +924,7 @@ int kbox_dispatch_prepare_request_ctx(struct kbox_supervisor_ctx *ctx,
 
     shared_path_journal_sync(ctx);
     pid = kbox_syscall_request_pid(req);
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), pid, ctx->sysnrs);
         if (!pt)
@@ -939,7 +939,7 @@ int kbox_dispatch_prepare_request_ctx(struct kbox_supervisor_ctx *ctx,
     if (ctx->active_guest_mem.ops != want_ops ||
         ctx->active_guest_mem.opaque != want_opaque)
         kbox_dispatch_bind_guest_mem(ctx, &req->guest_mem, req->pid);
-    if (ctx->fd_table && !KBOX_CTX_PROC_FD(ctx)->initialized &&
+    if (ctx->fd_table && !kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) &&
         ctx->fd_table->current_owner != pid)
         ctx->fd_table->current_owner = pid;
     if (ctx->fd_inject_ops && ctx->exec_mode != KBOX_EXEC_MODE_UNSELECTED)
@@ -1332,7 +1332,7 @@ static int vproc_magic_base(struct kbox_supervisor_ctx *ctx,
         snprintf(base, cap, "/");
         return 1;
     }
-    if (ctx->fd_table || KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (ctx->fd_table || kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         if (is_self)
             t = ctx->fd_table;
         else if (req)
@@ -3789,7 +3789,7 @@ static size_t vproc_build_dir_entries(struct kbox_supervisor_ctx *ctx,
                 const struct kbox_vpid_entry *e =
                     &KBOX_CTX_VPID(ctx)->entries[i];
                 int dup = 0;
-                if (!e->used || e->vpid <= 1)
+                if (e->state != KBOX_VPID_ENTRY_ALLOCATED || e->vpid <= 1)
                     continue;
                 for (size_t k = 0; k < npids; k++) {
                     if (pids[k] == e->vpid) {
@@ -10200,7 +10200,7 @@ struct kbox_dispatch kbox_dispatch_complete_pending_poll(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
@@ -10234,7 +10234,7 @@ struct kbox_dispatch kbox_dispatch_complete_pending_read(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
@@ -10277,7 +10277,7 @@ struct kbox_dispatch kbox_dispatch_complete_pending_write(
 
     struct kbox_syscall_request r = pe->req;
     struct kbox_guest_mem_ctx_snapshot saved;
-    if (KBOX_CTX_PROC_FD(ctx)->initialized) {
+    if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx))) {
         struct kbox_fd_table *pt =
             kbox_proc_fd_for(KBOX_CTX_PROC_FD(ctx), r.pid, ctx->sysnrs);
         if (!pt)
@@ -11197,7 +11197,7 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
     if (ctx->host_nrs && ctx->sysnrs &&
         !dispatch_is_orphan_child(ctx, req) &&
         (nr == ctx->host_nrs->exit || nr == ctx->host_nrs->exit_group)) {
-        if (KBOX_CTX_PROC_FD(ctx)->initialized &&
+        if (kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) &&
             req->source == KBOX_SYSCALL_SOURCE_SECCOMP && ctx->fd_table) {
             pid_t exit_tgid = ctx->fd_table->tgid;
             if (exit_tgid > 0)
@@ -11609,7 +11609,7 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                             (int) target);
                 return kbox_dispatch_errno(EPERM);
             }
-            if (sig == SIGKILL && KBOX_CTX_PROC_FD(ctx)->initialized && ctx->sysnrs) {
+            if (sig == SIGKILL && kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) && ctx->sysnrs) {
                 pid_t tgid = kbox_proc_fd_host_tgid(real);
                 if (tgid > 0)
                     (void) kbox_proc_fd_preexit(KBOX_CTX_PROC_FD(ctx), tgid,
@@ -11692,7 +11692,7 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                     return kbox_dispatch_errno(EPERM);
                 }
             }
-            if (sig == SIGKILL && KBOX_CTX_PROC_FD(ctx)->initialized && ctx->sysnrs &&
+            if (sig == SIGKILL && kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) && ctx->sysnrs &&
                 real_tgid > 0)
                 (void) kbox_proc_fd_preexit(KBOX_CTX_PROC_FD(ctx), real_tgid,
                                             ctx->sysnrs);
@@ -11758,7 +11758,7 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
                             (int) target);
                 return kbox_dispatch_errno(EPERM);
             }
-            if (sig == SIGKILL && KBOX_CTX_PROC_FD(ctx)->initialized && ctx->sysnrs &&
+            if (sig == SIGKILL && kbox_proc_fd_ready(KBOX_CTX_PROC_FD(ctx)) && ctx->sysnrs &&
                 real_tid > 0) {
                 pid_t tgid = kbox_proc_fd_host_tgid(real_tid);
                 if (tgid > 0)

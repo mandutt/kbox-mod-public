@@ -140,7 +140,7 @@ static int vpid_find_real(const struct kbox_vpid_table *table, pid_t real)
     if (!table || real <= 0)
         return -1;
     for (int i = 0; i < KBOX_VPID_MAX; i++) {
-        if (table->entries[i].used && table->entries[i].real == real)
+        if (table->entries[i].state == KBOX_VPID_ENTRY_ALLOCATED && table->entries[i].real == real)
             return i;
     }
     return -1;
@@ -151,7 +151,7 @@ static int vpid_find_vpid(const struct kbox_vpid_table *table, pid_t vpid)
     if (!table || vpid <= 0)
         return -1;
     for (int i = 0; i < KBOX_VPID_MAX; i++) {
-        if (table->entries[i].used && table->entries[i].vpid == vpid)
+        if (table->entries[i].state == KBOX_VPID_ENTRY_ALLOCATED && table->entries[i].vpid == vpid)
             return i;
     }
     return -1;
@@ -222,7 +222,7 @@ pid_t vpid_alloc_locked(struct kbox_vpid_table *table)
     if (!table)
         return 0;
     for (int i = 0; i < KBOX_VPID_MAX; i++)
-        used += table->entries[i].used ? 1u : 0u;
+        used += table->entries[i].state == KBOX_VPID_ENTRY_ALLOCATED ? 1u : 0u;
     if (used >= KBOX_VPID_MAX)
         return 0;
 
@@ -263,9 +263,8 @@ int vpid_add_locked(struct kbox_vpid_table *table,
 
     vpid_reap_cache_clear_real(table, real);
     for (int i = 0; i < KBOX_VPID_MAX; i++) {
-        if (table->entries[i].used)
+        if (table->entries[i].state != KBOX_VPID_ENTRY_FREE)
             continue;
-        table->entries[i].used = 1;
         table->entries[i].state = KBOX_VPID_ENTRY_ALLOCATED;
         table->entries[i].real = real;
         table->entries[i].vpid = vpid;
@@ -385,7 +384,7 @@ unsigned vpid_count_locked(const struct kbox_vpid_table *table)
     if (!table)
         return 0;
     for (int i = 0; i < KBOX_VPID_MAX; i++)
-        n += table->entries[i].used ? 1u : 0u;
+        n += table->entries[i].state == KBOX_VPID_ENTRY_ALLOCATED ? 1u : 0u;
     return n;
 }
 
