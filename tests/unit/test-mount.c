@@ -88,6 +88,22 @@ static void test_parse_target_too_long(void)
     ASSERT_EQ(kbox_parse_bind_spec(big, &spec), -1);
 }
 
+static void test_apply_bind_mounts_invalid_args(void)
+{
+    struct kbox_bind_spec spec;
+
+    memset(&spec, 0, sizeof(spec));
+    strcpy(spec.source, "/src");
+    strcpy(spec.target, "/dst");
+    ASSERT_EQ(kbox_apply_bind_mounts(NULL, &spec, 1), -1);
+    ASSERT_EQ(kbox_apply_bind_mounts((const struct kbox_sysnrs *) 1, NULL, 1),
+              -1);
+    ASSERT_EQ(kbox_apply_bind_mounts((const struct kbox_sysnrs *) 1, &spec, -1),
+              -1);
+    ASSERT_EQ(kbox_apply_bind_mounts((const struct kbox_sysnrs *) 1, &spec, 0),
+              0);
+}
+
 void test_mount_init(void)
 {
     TEST_REGISTER(test_parse_basic);
@@ -100,4 +116,5 @@ void test_mount_init(void)
     TEST_REGISTER(test_parse_multiple_colons);
     TEST_REGISTER(test_parse_source_too_long);
     TEST_REGISTER(test_parse_target_too_long);
+    TEST_REGISTER(test_apply_bind_mounts_invalid_args);
 }

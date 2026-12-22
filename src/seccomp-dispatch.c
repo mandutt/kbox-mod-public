@@ -862,6 +862,9 @@ static void shared_path_event_apply(struct kbox_supervisor_ctx *ctx,
     }
 }
 
+static pthread_mutex_t g_shared_path_journal_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_shared_path_journal_seq;
+
 static void shared_path_journal_sync(struct kbox_supervisor_ctx *ctx)
 {
     struct kbox_shared_path_event ev;
@@ -870,11 +873,12 @@ static void shared_path_journal_sync(struct kbox_supervisor_ctx *ctx)
 
     if (!ctx || !kbox_lkl_shared_active())
         return;
-    cursor = ctx->shared_path_journal_seq;
+    pthread_mutex_lock(&g_shared_path_journal_mutex);
+    cursor = g_shared_path_journal_seq;
     while ((rc = kbox_lkl_shared_path_journal_next(&cursor, &ev)) > 0) {
         if (ev.origin_pid != (int32_t) getpid())
             shared_path_event_apply(ctx, &ev);
-        ctx->shared_path_journal_seq = cursor;
+        g_shared_path_journal_seq = cursor;
     }
     if (rc < 0) {
         static int overflow_warned;
@@ -883,8 +887,10 @@ static void shared_path_journal_sync(struct kbox_supervisor_ctx *ctx)
             fprintf(stderr,
                     "kbox: shared path journal overflow; fd paths may be stale\n");
         }
-        ctx->shared_path_journal_seq = cursor;
+        g_shared_path_journal_seq = cursor;
     }
+    ctx->shared_path_journal_seq = g_shared_path_journal_seq;
+    pthread_mutex_unlock(&g_shared_path_journal_mutex);
 }
 
 static void shared_path_journal_emit(struct kbox_supervisor_ctx *ctx,
@@ -3273,11 +3279,6 @@ static int virtual_proc_path_kind(const char *path)
     return (int) kbox_vproc_path_kind(path);
 }
 
-static int virtual_proc_dir_kind(const char *path)
-{
-    return kbox_vproc_dir_kind(path);
-}
-
 struct kbox_vproc_dirent {
     char name[32];
     uint8_t type;
@@ -4146,13 +4147,18 @@ static int virtual_proc_maps_content(const struct kbox_supervisor_ctx *ctx,
             char *q = strstr(line, "kbox-shadow");
             char *path_start = q;
             unsigned long long ino = 0;
+            unsigned long map_start = 0, map_end = 0, map_off = 0;
+            unsigned int map_maj = 0, map_min = 0;
+            char map_perms[8] = {0};
             const char *label = "/proc/self/exe";
             while (path_start > line && path_start[-1] != ' ')
                 path_start--;
             size_t prefix = (size_t) (path_start - line);
             if (prefix > sizeof(out) - 64)
                 continue;
-            if (sscanf(line, "%*lx-%*lx %*4s %*lx %*x:%*x %llx", &ino) == 1) {
+            if (sscanf(line, "%lx-%lx %7s %lx %x:%x %llx", &map_start,
+                       &map_end, map_perms, &map_off, &map_maj, &map_min,
+                       &ino) == 7) {
                 if (first_shadow_ino == 0)
                     first_shadow_ino = ino;
                 if (ino != first_shadow_ino)
@@ -4183,17 +4189,6 @@ static int virtual_proc_maps_content(const struct kbox_supervisor_ctx *ctx,
         used = (size_t) n;
     }
     *out_len = used;
-    return 0;
-}
-
-static int vproc_is_self_pid_component(const char *part, size_t len)
-{
-    if (len == 4 && memcmp(part, "self", 4) == 0)
-        return 1;
-    if (len == 11 && memcmp(part, "thread-self", 11) == 0)
-        return 1;
-    if (len == 1 && part[0] == '1')
-        return 1;
     return 0;
 }
 
@@ -7202,7 +7197,8 @@ static struct kbox_dispatch forward_fcntl(
             lret == -EPERM || lret == -EACCES)
             lret = 0;
         if (is_get && lret >= 0)
-            guest_mem_write(ctx, lpid, (uint64_t) arg, &fl, sizeof(fl));        return kbox_dispatch_from_lkl(lret);
+            guest_mem_write(ctx, lpid, (uint64_t) arg, &fl, sizeof(fl));
+        return kbox_dispatch_from_lkl(lret);
     }
 
     long ret = kbox_lkl_fcntl(ctx->sysnrs, lkl_fd, cmd, arg);
@@ -11109,11 +11105,12 @@ __attribute__((noinline)) static struct kbox_dispatch kbox_dispatch_request_inne
     struct kbox_supervisor_ctx *ctx,
     const struct kbox_syscall_request *req)
 {
-    const struct kbox_host_nrs *h = ctx->host_nrs;
+    const struct kbox_host_nrs *h;
     int nr;
 
     if (!ctx || !req)
         return kbox_dispatch_errno(EINVAL);
+    h = ctx->host_nrs;
 
     if (kbox_dispatch_prepare_request_ctx(ctx, req) < 0)
         return kbox_dispatch_errno(ENOMEM);

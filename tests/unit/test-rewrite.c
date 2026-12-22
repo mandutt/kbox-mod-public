@@ -1571,8 +1571,18 @@ static void test_rewrite_apply_memfd_phase1_path_candidates_aarch64(void)
     close(fd);
 }
 
+static void test_rewrite_has_fork_sites_memfd_invalid(void)
+{
+    struct kbox_host_nrs host;
+
+    memset(&host, 0, sizeof(host));
+    ASSERT_EQ(kbox_rewrite_has_fork_sites_memfd(-1, &host), -1);
+    ASSERT_EQ(kbox_rewrite_has_fork_sites_memfd(0, NULL), -1);
+}
+
 void test_rewrite_init(void)
 {
+    TEST_REGISTER(test_rewrite_has_fork_sites_memfd_invalid);
     TEST_REGISTER(test_syscall_mode_parser);
     TEST_REGISTER(test_elf_exec_segment_walker);
     TEST_REGISTER(test_rewrite_analyze_x86_64);
