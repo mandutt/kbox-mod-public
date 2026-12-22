@@ -148,6 +148,7 @@ struct kbox_fd_table {
 struct kbox_proc_fd_slots {
     pid_t tgid;
     struct kbox_fd_table *table;
+    unsigned dead_scans; /* preserve_dead grace counter for late ptrace forks */
 };
 struct kbox_proc_fd_tables {
     int initialized;

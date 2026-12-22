@@ -1904,18 +1904,29 @@ static int proc_grow(struct kbox_proc_fd_tables *r, int need)
 
 static void proc_prune(struct kbox_proc_fd_tables *r, const struct kbox_sysnrs *s)
 {
-    if (r->preserve_dead)
-        return;
     for (int i = 1; i < r->cap; i++) {
         if (!r->slots[i].table)
             continue;
-        if (proc_pid_alive(r->slots[i].tgid))
+        if (proc_pid_alive(r->slots[i].tgid)) {
+            r->slots[i].dead_scans = 0;
             continue;
+        }
+        if (r->preserve_dead) {
+            /* Keep a dead parent's table for a short grace window so a late
+             * ptrace fork/vfork/clone event can still clone from it, but do
+             * not retain every dead process table for the whole traced
+             * lifetime (that leaked ~64 KiB per guest process). */
+            if (r->slots[i].dead_scans < 2) {
+                r->slots[i].dead_scans++;
+                continue;
+            }
+        }
         proc_cache_drop(r, r->slots[i].table);
         kbox_fd_table_destroy(r->slots[i].table, s);
         free(r->slots[i].table);
         r->slots[i].table = NULL;
         r->slots[i].tgid = 0;
+        r->slots[i].dead_scans = 0;
         if (r->count > 0)
             r->count--;
     }
@@ -2051,6 +2062,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     }
     r->slots[slot].tgid = tgid;
     r->slots[slot].table = nt;
+    r->slots[slot].dead_scans = 0;
     r->count++;
     r->cache_pid[r->cache_next] = pid;
     r->cache_table[r->cache_next] = nt;
@@ -2080,6 +2092,10 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     if (!r || !r->initialized || !r->slots || r->cap <= 0 ||
         parent_tgid <= 0 || child_pid <= 0 || !r->slots[0].table)
         return 0;
+    /* Fork paths create child tables through this helper without going
+     * through kbox_proc_fd_for(), so prune dead process tables here too. */
+    if ((r->next_prune++ % 32) == 0)
+        proc_prune(r, s);
     pid_t child_tgid = kbox_proc_fd_host_tgid(child_pid);
     if (child_tgid <= 0)
         child_tgid = child_pid;
@@ -2108,6 +2124,15 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
         }
     }
     if (slot < 0) {
+        proc_prune(r, s);
+        for (int i = 1; i < r->cap; i++) {
+            if (!r->slots[i].table) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
         int old_cap = r->cap;
         if (proc_grow(r, old_cap + 1) < 0)
             return 0;
@@ -2127,6 +2152,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
                 (int) child_tgid, skipped);
     r->slots[slot].tgid = child_tgid;
     r->slots[slot].table = nt;
+    r->slots[slot].dead_scans = 0;
     r->count++;
     r->cache_pid[r->cache_next] = child_pid;
     r->cache_table[r->cache_next] = nt;
@@ -2324,6 +2350,7 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
             free(r->slots[i].table);
         r->slots[i].table = NULL;
         r->slots[i].tgid = 0;
+        r->slots[i].dead_scans = 0;
     }
     free(r->slots);
     r->slots = NULL;
