@@ -17,6 +17,7 @@ static void state_slot_reset_fields(struct kbox_state_slot *slot)
     slot->index = index;
     slot->magic = KBOX_STATE_SLOT_MAGIC;
     slot->parent_slot = -1;
+    slot->vfork_state = KBOX_VFORK_IDLE;
     slot->vfork_fd_sock_w = -1;
     slot->vfork_notify_wfd = -1;
     slot->vfork_parent_mem_fd = -1;

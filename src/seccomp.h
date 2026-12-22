@@ -211,11 +211,25 @@ static inline void kbox_pending_transition(struct kbox_pending_request *pe,
         pe->state = next;
 }
 
+enum kbox_dispatch_bind_state {
+    KBOX_DISPATCH_BIND_UNBOUND = 0,
+    KBOX_DISPATCH_BIND_BOUND,
+    KBOX_DISPATCH_BIND_DEFERRED_SWAPPED,
+    KBOX_DISPATCH_BIND_RESTORED,
+};
+
+enum kbox_notif_result_probe_state {
+    KBOX_NOTIF_RESULT_UNKNOWN = 0,
+    KBOX_NOTIF_RESULT_SUPPORTED,
+    KBOX_NOTIF_RESULT_UNSUPPORTED,
+};
+
 struct kbox_guest_mem_ctx_snapshot {
     struct kbox_guest_mem active;
     enum kbox_guest_mem_backend active_backend;
     enum kbox_guest_mem_backend guest_backend;
     const struct kbox_guest_mem_ops *guest_ops;
+    enum kbox_dispatch_bind_state bind_state;
 };
 
 /* kbox-internal prctl option: opt this guest process tree into ptrace-based
@@ -275,9 +289,9 @@ struct kbox_supervisor_ctx {
     int root_identity;
     int net_allowed;
     uint64_t shadow_share_key;
-    /* SECCOMP_USER_NOTIF_FLAG_RESULT feature probe state:
-     * 0 = unknown, 1 = supported, -1 = unsupported (EINVAL fallback). */
-    int notif_result_state;
+    /* SECCOMP_USER_NOTIF_FLAG_RESULT feature probe state. */
+    enum kbox_notif_result_probe_state notif_result_state;
+    enum kbox_dispatch_bind_state dispatch_bind_state;
 #define KBOX_NOTIF_RESULT_PENDING_MAX 256
     struct {
         uint64_t id;
@@ -413,6 +427,7 @@ static inline void kbox_guest_mem_bind_ctx(struct kbox_supervisor_ctx *ctx,
         kbox_guest_mem_backend_from_ops(ctx->active_guest_mem.ops);
     ctx->guest_mem_backend = ctx->active_guest_mem_backend;
     ctx->guest_mem_ops = ctx->active_guest_mem.ops;
+    ctx->dispatch_bind_state = KBOX_DISPATCH_BIND_BOUND;
 }
 
 static inline void kbox_exec_mode_transition(struct kbox_supervisor_ctx *ctx,

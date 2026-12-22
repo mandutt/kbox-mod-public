@@ -65,6 +65,15 @@ struct kbox_state_slot {
 
     /* Shared-LKL COW vfork/sync state (kept per process for isolation; the
      * true CLONE_VM path will not need the sync channel, but fallback does). */
+    enum kbox_vfork_state {
+        KBOX_VFORK_IDLE = 0,
+        KBOX_VFORK_ARMED,
+        KBOX_VFORK_PARENT_ACTIVE,
+        KBOX_VFORK_PARENT_SERVING,
+        KBOX_VFORK_CHILD_SYNC,
+        KBOX_VFORK_CLOSED,
+        KBOX_VFORK_FAILED,
+    } vfork_state;
     int vfork_fd_sock_w;
     int vfork_notify_wfd;
     int vfork_parent_mem_fd;

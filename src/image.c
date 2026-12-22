@@ -1432,12 +1432,28 @@ static int kbox_read_full(int fd, void *buf, size_t len)
  * blocks reading the read end and halts the kernel only after the last
  * guest (including SIGKILLed ones) has closed it.
  */
+enum kbox_net_slot_lifecycle {
+    KBOX_NET_SLOT_FREE = 0,
+    KBOX_NET_SLOT_RESERVED,
+    KBOX_NET_SLOT_ATTACHED,
+    KBOX_NET_SLOT_RECOVERING,
+};
+
 struct kbox_net_slot_state {
     volatile int lock;
     volatile unsigned int used;
+    volatile unsigned char state[32];
     void *host_task[32];
 };
 static struct kbox_net_slot_state *g_net_slot_state;
+
+static inline void kbox_net_slot_set_state(int slot,
+                                           enum kbox_net_slot_lifecycle st)
+{
+    if (g_net_slot_state && slot > 0 && slot < 32)
+        __atomic_store_n(&g_net_slot_state->state[slot], (unsigned char) st,
+                         __ATOMIC_RELEASE);
+}
 
 static int kbox_net_slot_alloc(void)
 {
@@ -1453,6 +1469,8 @@ static int kbox_net_slot_alloc(void)
     for (int s = 1; s < pool; s++) {
         if (!(g_net_slot_state->used & (1u << s))) {
             g_net_slot_state->used |= (1u << s);
+            __atomic_store_n(&g_net_slot_state->state[s],
+                             KBOX_NET_SLOT_RESERVED, __ATOMIC_RELEASE);
             slot = s;
             break;
         }
@@ -1468,6 +1486,8 @@ static void kbox_net_slot_release(int slot)
     while (__atomic_exchange_n(&g_net_slot_state->lock, 1, __ATOMIC_ACQUIRE))
         ;
     g_net_slot_state->used &= ~(1u << slot);
+    __atomic_store_n(&g_net_slot_state->state[slot],
+                     KBOX_NET_SLOT_FREE, __ATOMIC_RELEASE);
     __atomic_store_n(&g_net_slot_state->lock, 0, __ATOMIC_RELEASE);
 }
 
@@ -1492,6 +1512,14 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
     uid_t override_uid = (uid_t) -1;
     gid_t override_gid = (gid_t) -1;
     struct kbox_shared_boot_msg msg = {-1, 0};
+    enum kbox_keeper_phase {
+        KBOX_KEEPER_BOOTING = 0,
+        KBOX_KEEPER_READY,
+        KBOX_KEEPER_SERVING,
+        KBOX_KEEPER_IDLE,
+        KBOX_KEEPER_SHUTDOWN,
+        KBOX_KEEPER_FAILED,
+    } keeper_phase = KBOX_KEEPER_BOOTING;
     long ret;
 
     (void) signal(SIGPIPE, SIG_IGN);
@@ -1505,6 +1533,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
         } else {
             g_net_slot_state->lock = 0;
             g_net_slot_state->used = 0;
+            memset((void *) g_net_slot_state->state, 0,
+                   sizeof(g_net_slot_state->state));
         }
     }
 
@@ -1586,6 +1616,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
     }
     close(boot_fd);
     boot_fd = -1;
+    keeper_phase = KBOX_KEEPER_READY;
 
     if (getenv("KBOX_SHARED_FORK_PROBE")) {
         struct timespec p0, p1;
@@ -1638,6 +1669,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
         }
         time_t last_activity = time(NULL);
         int life_open = 1;
+        keeper_phase = KBOX_KEEPER_SERVING;
         for (;;) {
             (void) waitpid(-1, NULL, WNOHANG);
             struct pollfd pf[2];
@@ -1651,7 +1683,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
             if (life_open && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
                 char c;
                 ssize_t rn = read(life_fd, &c, 1);
-                if (rn <= 0) { close(life_fd); life_fd = -1; life_open = 0; }
+                if (rn <= 0) { close(life_fd); life_fd = -1; life_open = 0; keeper_phase = KBOX_KEEPER_IDLE; }
             }
             if (lfd >= 0 && nf == 2 && (pf[1].revents & POLLIN)) {
                 int cfd = accept(lfd, NULL, NULL);
@@ -1802,6 +1834,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 _exit(crc < 0 ? 1 : crc);
                             }
                             int st = 0, gone = 0;
+                            if (iso_slot > 0)
+                                kbox_net_slot_set_state(iso_slot, KBOX_NET_SLOT_ATTACHED);
                             struct timespec ts0; clock_gettime(CLOCK_MONOTONIC, &ts0);
                             for (;;) {
                                 pid_t wr = waitpid(gp, &st, WNOHANG);
@@ -1835,6 +1869,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                       : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1);
                             if (iso_slot > 0) {
                                 extern int kbox_net_recover_slot(int, const struct kbox_sysnrs *);
+                                kbox_net_slot_set_state(iso_slot, KBOX_NET_SLOT_RECOVERING);
                                 void *dead_task = NULL;
                                 if (g_net_slot_state)
                                     dead_task = __atomic_exchange_n(
@@ -1877,7 +1912,9 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
             if (!life_open && lfd < 0) break;
         }
         if (lfd >= 0) { close(lfd); if (sockpath) unlink(sockpath); }
-    }    if (sysnrs)
+    }
+    keeper_phase = KBOX_KEEPER_SHUTDOWN;
+    if (sysnrs)
         (void) kbox_lkl_sync(sysnrs);
     if (args->net && net_added)
         kbox_net_cleanup();
@@ -1885,6 +1922,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
     _exit(0);
 
 fail:
+    keeper_phase = KBOX_KEEPER_FAILED;
     msg.rc = -1;
     msg.err = errno;
     if (boot_fd >= 0) {

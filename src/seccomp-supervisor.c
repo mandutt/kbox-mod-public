@@ -1395,6 +1395,19 @@ static int mt_debug_enabled(void)
 }
 static volatile int mt_dbg_seq;
 
+enum kbox_mt_pool_state {
+    KBOX_MT_INIT = 0,
+    KBOX_MT_RUNNING,
+    KBOX_MT_QUIESCING,
+    KBOX_MT_STOPPED,
+};
+
+enum kbox_mt_worker_state {
+    KBOX_MT_WORKER_INIT = 0,
+    KBOX_MT_WORKER_READY,
+    KBOX_MT_WORKER_STOPPED,
+};
+
 struct kbox_mt_state {
     struct kbox_supervisor_ctx *ctx;
     pthread_mutex_t qlock;
@@ -1410,12 +1423,14 @@ struct kbox_mt_state {
     volatile int max_active;
     pthread_t *threads;
     struct kbox_mt_worker **workers;
+    volatile int state;
 };
 
 struct kbox_mt_worker {
     struct kbox_mt_state *mt;
     struct kbox_supervisor_ctx *wctx;
     volatile int ready;
+    volatile int state;
     pid_t root_tgid;
     pid_t tcache_pid[32];
     pid_t tcache_tgid[32];
@@ -1606,6 +1621,7 @@ static void *mt_worker_main(void *arg)
      * races on host0/host_task_id inside this LKL SMP prototype. */
     (void) kbox_lkl_close(w->wctx->sysnrs, -1);
     __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->state, KBOX_MT_WORKER_READY, __ATOMIC_RELEASE);
 
     while (!mt->stop && !supervisor_term_signal) {
         struct pollfd pfd;
@@ -1674,6 +1690,7 @@ static void *mt_worker_main(void *arg)
         build_response(&resp, notif.id, &d);
         (void) kbox_notify_send(mt->ctx->listener_fd, &resp);
     }
+    __atomic_store_n(&w->state, KBOX_MT_WORKER_STOPPED, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -1684,6 +1701,7 @@ static void mt_start(struct kbox_mt_state *mt,
     memset(mt, 0, sizeof(*mt));
     mt->ctx = ctx;
     mt->nworkers = 0;
+    mt->state = KBOX_MT_STOPPED;
     if (nworkers <= 1)
         return;
     if (getenv("KBOX_SHARED_LKL") &&
@@ -1738,6 +1756,7 @@ static void mt_start(struct kbox_mt_state *mt,
         for (int spin = 0; spin < 5000 && !__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE); spin++)
             usleep(1000);
     }
+    __atomic_store_n(&mt->state, KBOX_MT_RUNNING, __ATOMIC_RELEASE);
     return;
 fail:
     mt->stop = 1;
@@ -1752,6 +1771,7 @@ fail:
     close(mt->qevent); mt->qevent = -1;
     pthread_mutex_destroy(&mt->qlock);
     mt->nworkers = 0;
+    __atomic_store_n(&mt->state, KBOX_MT_STOPPED, __ATOMIC_RELEASE);
     fprintf(stderr, "kbox: supervisor worker start failed; using single thread\n");
 }
 
@@ -1760,6 +1780,7 @@ static void mt_stop(struct kbox_mt_state *mt)
     struct kbox_mt_item *it;
     if (mt->nworkers <= 0)
         return;
+    __atomic_store_n(&mt->state, KBOX_MT_QUIESCING, __ATOMIC_RELEASE);
     mt->stop = 1;
     for (int i = 0; i < mt->nworkers; i++) {
         int joined = 0;
@@ -1789,6 +1810,7 @@ static void mt_stop(struct kbox_mt_state *mt)
     close(mt->qevent);
     pthread_mutex_destroy(&mt->qlock);
     mt->nworkers = 0;
+    __atomic_store_n(&mt->state, KBOX_MT_STOPPED, __ATOMIC_RELEASE);
 }
 
 static int supervise_loop(struct kbox_supervisor_ctx *ctx)
@@ -2086,7 +2108,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
         pid_t fork_parent_tgid =
             ctx->fd_table ? ctx->fd_table->tgid : 0;
         int result_try =
-            (fork_candidate && ctx->notif_result_state != -1 &&
+            (fork_candidate && ctx->notif_result_state != KBOX_NOTIF_RESULT_UNSUPPORTED &&
              ctx->notif_result_pending_count <
                  KBOX_NOTIF_RESULT_PENDING_MAX);
         int result_requested = 0;
@@ -2106,7 +2128,7 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
         if (result_requested && (ret == -EINVAL || ret == -ENOMEM)) {
             int e = -ret;
             if (e == EINVAL)
-                ctx->notif_result_state = -1;
+                ctx->notif_result_state = KBOX_NOTIF_RESULT_UNSUPPORTED;
             if (ctx->verbose)
                 fprintf(stderr,
                         "kbox: seccomp USER_NOTIF RESULT %s (%s); "
@@ -2178,8 +2200,8 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
             goto out;
         }
         if (ret == 0 && result_requested) {
-            if (ctx->notif_result_state == 0) {
-                ctx->notif_result_state = 1;
+            if (ctx->notif_result_state == KBOX_NOTIF_RESULT_UNKNOWN) {
+                    ctx->notif_result_state = KBOX_NOTIF_RESULT_SUPPORTED;
                 if (ctx->verbose)
                     fprintf(stderr,
                             "kbox: seccomp USER_NOTIF RESULT supported\n");

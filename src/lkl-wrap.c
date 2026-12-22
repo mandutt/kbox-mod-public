@@ -26,10 +26,18 @@
  * the allocating process notices the owner pid is gone.  The old bump-only
  * counter leaked one 1 MB slot per keeper request and exhausted the arena
  * after 62 requests. */
+enum kbox_shared_stack_slot_state {
+    KBOX_SHARED_STACK_FREE = 0,
+    KBOX_SHARED_STACK_LEASED,
+    KBOX_SHARED_STACK_ORPHANED,
+};
+
 struct kbox_shared_stack_header {
     volatile uint32_t owner[KBOX_SHARED_STACK_SLOTS];
+    volatile unsigned char state[KBOX_SHARED_STACK_SLOTS];
     unsigned char pad[KBOX_SHARED_ARENA_HEADER -
-                      sizeof(uint32_t) * KBOX_SHARED_STACK_SLOTS];
+                      sizeof(uint32_t) * KBOX_SHARED_STACK_SLOTS -
+                      sizeof(unsigned char) * KBOX_SHARED_STACK_SLOTS];
 };
 
 struct kbox_shared_stack_tls {
@@ -218,9 +226,13 @@ int kbox_lkl_shared_prepare(void)
         return -1;
     }
     g_lkl_stack_header = g_lkl_stack_arena;
-    for (unsigned long si = 0; si < KBOX_SHARED_STACK_SLOTS; si++)
+    for (unsigned long si = 0; si < KBOX_SHARED_STACK_SLOTS; si++) {
         __atomic_store_n(&g_lkl_stack_header->owner[si], 0u,
                          __ATOMIC_RELEASE);
+        __atomic_store_n(&g_lkl_stack_header->state[si],
+                         (unsigned char) KBOX_SHARED_STACK_FREE,
+                         __ATOMIC_RELEASE);
+    }
 
     /* Process-shared guest-path record pool: shared-fork children keep their
      * own fd tables, but every path string lives in this pool so any process's
@@ -495,8 +507,12 @@ static int kbox_shared_stack_alloc_slot(pid_t self)
 
         if (__atomic_compare_exchange_n(&h->owner[i], &expect,
                                         (uint32_t) self, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&h->state[i],
+                             (unsigned char) KBOX_SHARED_STACK_LEASED,
+                             __ATOMIC_RELEASE);
             return (int) i;
+        }
     }
     /* Reclaim slots whose owning process or thread is gone (SIGKILLed
      * keeper children are normally released explicitly; this catches guest
@@ -508,14 +524,21 @@ static int kbox_shared_stack_alloc_slot(pid_t self)
         if (cur == 0 || kbox_shared_pid_alive((pid_t) cur))
             continue;
         expect = cur;
+        __atomic_store_n(&h->state[i],
+                         (unsigned char) KBOX_SHARED_STACK_ORPHANED,
+                         __ATOMIC_RELAXED);
         if (!__atomic_compare_exchange_n(&h->owner[i], &expect, 0, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
         expect = 0;
         if (__atomic_compare_exchange_n(&h->owner[i], &expect,
                                         (uint32_t) self, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&h->state[i],
+                             (unsigned char) KBOX_SHARED_STACK_LEASED,
+                             __ATOMIC_RELEASE);
             return (int) i;
+        }
     }
     return -1;
 }
@@ -554,10 +577,13 @@ void kbox_lkl_shared_release_stack(void)
         (unsigned long) g_lkl_stack_tls.slot < KBOX_SHARED_STACK_SLOTS) {
         uint32_t expect = (uint32_t) g_lkl_stack_tls.pid;
 
-        (void) __atomic_compare_exchange_n(&h->owner[g_lkl_stack_tls.slot],
-                                           &expect, 0, 0,
-                                           __ATOMIC_ACQ_REL,
-                                           __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&h->owner[g_lkl_stack_tls.slot],
+                                        &expect, 0, 0,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+            __atomic_store_n(&h->state[g_lkl_stack_tls.slot],
+                             (unsigned char) KBOX_SHARED_STACK_FREE,
+                             __ATOMIC_RELEASE);
     }
     g_lkl_stack_tls.pid = 0;
     g_lkl_stack_tls.slot = 0;
@@ -577,8 +603,12 @@ int kbox_lkl_shared_release_stack_pid(pid_t pid)
         uint32_t expect = (uint32_t) pid;
 
         if (__atomic_compare_exchange_n(&h->owner[i], &expect, 0, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&h->state[i],
+                             (unsigned char) KBOX_SHARED_STACK_FREE,
+                             __ATOMIC_RELEASE);
             freed++;
+        }
     }
     return freed;
 }

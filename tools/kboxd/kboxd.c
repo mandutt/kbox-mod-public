@@ -77,6 +77,14 @@ typedef struct {
     size_t len, cap;
 } buf_t;
 
+enum kboxd_client_state {
+    KBOX_CLIENT_FREE = 0,
+    KBOX_CLIENT_ACCEPTED,
+    KBOX_CLIENT_READING,
+    KBOX_CLIENT_OUTPUT,
+    KBOX_CLIENT_CLOSING,
+};
+
 typedef struct {
     int fd;
     int active;
@@ -84,6 +92,7 @@ typedef struct {
     size_t inlen, incap;
     unsigned char *out;
     size_t outlen, outoff, outcap;
+    enum kboxd_client_state state;
 } client_t;
 
 typedef struct {
@@ -92,6 +101,19 @@ typedef struct {
     int client;
     unsigned char suppress_started;
 } job_t;
+
+enum kboxd_proc_state {
+    KBOX_PROC_STOPPED = 0,
+    KBOX_PROC_STARTING,
+    KBOX_PROC_READY,
+    KBOX_PROC_RESTARTING,
+};
+
+static enum kboxd_proc_state g_proc_state = KBOX_PROC_STOPPED;
+
+static inline void kboxd_proc_transition(enum kboxd_proc_state next) {
+    g_proc_state = next;
+}
 
 static client_t g_clients[MAX_CLIENTS];
 static job_t g_jobs[MAX_JOBS];
@@ -256,6 +278,7 @@ static void client_queue_frame(client_t *c, int type, const unsigned char *paylo
     c->outlen += 5;
     if (len) memcpy(c->out + c->outlen, payload, len);
     c->outlen += len;
+    c->state = KBOX_CLIENT_OUTPUT;
 }
 
 static void client_flush(client_t *c) {
@@ -269,11 +292,14 @@ static void client_flush(client_t *c) {
             return;
         /* connection broken */
         c->active = 0;
+        c->state = KBOX_CLIENT_CLOSING;
         return;
     }
     if (c->outoff >= c->outlen) {
         c->outoff = 0;
         c->outlen = 0;
+        if (c->state == KBOX_CLIENT_OUTPUT)
+            c->state = KBOX_CLIENT_ACCEPTED;
     }
 }
 
@@ -306,6 +332,7 @@ static void remove_job(job_t *job) {
 static void close_client(int idx) {
     client_t *c = &g_clients[idx];
     if (!c->active && c->fd < 0) return;
+    c->state = KBOX_CLIENT_CLOSING;
     /* cancel jobs owned by this client */
     for (int i = 0; i < MAX_JOBS; i++) {
         if (g_jobs[i].active && g_jobs[i].client == idx) {
@@ -538,6 +565,7 @@ static int start_kbox(void) {
     g_kbox_in = in_p[1];
     g_kbox_out = out_p[0];
     fcntl(g_kbox_out, F_SETFL, fcntl(g_kbox_out, F_GETFL) | O_NONBLOCK);
+    kboxd_proc_transition(KBOX_PROC_STARTING);
     g_agent_inlen = 0;
     g_ready = 0;
     g_agent_pid = 0;
@@ -589,6 +617,7 @@ static int start_kbox(void) {
                     }
                     g_agent_pid = apid;
                     g_ready = 1;
+                    kboxd_proc_transition(KBOX_PROC_READY);
                 }
                 memmove(g_agent_in, g_agent_in + 5 + plen, g_agent_inlen - 5 - plen);
                 g_agent_inlen -= 5 + (size_t)plen;
@@ -606,6 +635,7 @@ static int start_kbox(void) {
         if (g_kbox_pid == pid) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); g_kbox_pid = -1; }
         if (g_kbox_in >= 0) { close(g_kbox_in); g_kbox_in = -1; }
         if (g_kbox_out >= 0) { close(g_kbox_out); g_kbox_out = -1; }
+        kboxd_proc_transition(KBOX_PROC_STOPPED);
         return -1;
     }
     g_last_pong = now_ms();
@@ -635,6 +665,7 @@ static void terminate_kbox(void) {
     if (kbox_out >= 0) close(kbox_out);
     kill_children();
     g_ready = 0;
+    kboxd_proc_transition(KBOX_PROC_STOPPED);
 }
 
 static void restart_kbox(const char *reason) {
@@ -644,6 +675,7 @@ static void restart_kbox(const char *reason) {
     fail_all_clients(reason);
     terminate_kbox();
     if (g_stop) return;
+    kboxd_proc_transition(KBOX_PROC_RESTARTING);
     uint64_t backoff = 500;
     while (!g_stop) {
         usleep((useconds_t)(backoff * 1000));
@@ -994,6 +1026,7 @@ static void accept_clients(void) {
         memset(&g_clients[slot], 0, sizeof(g_clients[slot]));
         g_clients[slot].fd = fd;
         g_clients[slot].active = 1;
+        g_clients[slot].state = KBOX_CLIENT_ACCEPTED;
         /* The request is often already queued in the socket buffer.  Read it
          * now instead of waiting for the next poll() iteration. */
         handle_client_read(slot);
@@ -1002,6 +1035,8 @@ static void accept_clients(void) {
 
 static void handle_client_read(int ci) {
     client_t *c = &g_clients[ci];
+    if (c->active && c->state == KBOX_CLIENT_ACCEPTED)
+        c->state = KBOX_CLIENT_READING;
     for (;;) {
         unsigned char tmp[65536];
         ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);

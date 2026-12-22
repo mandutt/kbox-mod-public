@@ -118,6 +118,7 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define g_vfork_notify_wfd (kbox_state_slot_get()->vfork_notify_wfd)
 #define g_vfork_parent_mem_fd (kbox_state_slot_get()->vfork_parent_mem_fd)
 #define g_vfork_parent_active (kbox_state_slot_get()->vfork_parent_active)
+#define g_vfork_state (kbox_state_slot_get()->vfork_state)
 #define g_vfork_cmd_w (kbox_state_slot_get()->vfork_cmd_w)
 #define g_vfork_ack_r (kbox_state_slot_get()->vfork_ack_r)
 #define g_vfork_softdirty (kbox_state_slot_get()->vfork_softdirty)
@@ -3751,7 +3752,8 @@ void kbox_syscall_trap_vfork_child_sync(void)
                                            0, 0, 0);
     g_vfork_parent_mem_fd = -1;
     g_vfork_parent_active = 0;
-}
+    g_vfork_state = KBOX_VFORK_CLOSED;
+    }
 
 /* Weak fallback for unit builds that link syscall-trap.c without lkl-wrap.c;
  * the real definition in lkl-wrap.c (weak library symbol) overrides it. */
@@ -3991,6 +3993,7 @@ static int clone_vm_child_main(void *arg)
     slot->trap_dispatch_gate_depth = 0;
     slot->trap_alt_stack_busy = 0;
     slot->vfork_parent_active = 0;
+    slot->vfork_state = KBOX_VFORK_IDLE;
     slot->vfork_parent_mem_fd = -1;
     slot->vfork_cmd_w = -1;
     slot->vfork_ack_r = -1;
@@ -4181,6 +4184,7 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack,
     child_slot->trap_dispatch_gate_depth = 0;
     child_slot->trap_alt_stack_busy = 0;
     child_slot->vfork_parent_active = 0;
+    child_slot->vfork_state = KBOX_VFORK_IDLE;
 
     saved_errno = errno;
     saved_current = current_dispatch_thread;
@@ -4306,6 +4310,7 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
     g_vfork_notify_wfd = p[1];
     g_vfork_parent_mem_fd = memfd;
     g_vfork_parent_active = memfd >= 0 ? 1 : 0;
+    g_vfork_state = KBOX_VFORK_ARMED;
     g_vfork_cmd_w = cp[1];
     g_vfork_ack_r = ap[0];
     g_vfork_fd_sock_w = sp[1];
@@ -4346,6 +4351,7 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
         g_vfork_notify_wfd = -1;
         g_vfork_parent_mem_fd = -1;
         g_vfork_parent_active = 0;
+        g_vfork_state = KBOX_VFORK_FAILED;
         g_vfork_cmd_w = -1;
         g_vfork_ack_r = -1;
         g_vfork_fd_sock_w = -1;
@@ -4377,6 +4383,7 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
         } else {
             g_vfork_fd_sock_w = -1;
         }
+        g_vfork_state = KBOX_VFORK_CHILD_SYNC;
         kbox_lkl_shared_child_reset();
         gmm_snapshot_baseline();
         return 0;
@@ -4389,6 +4396,7 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
     g_vfork_notify_wfd = -1;
     g_vfork_parent_mem_fd = -1;
     g_vfork_parent_active = 0;
+    g_vfork_state = KBOX_VFORK_PARENT_SERVING;
     if (sp[1] >= 0)
         (void) kbox_syscall_trap_host_syscall6(
             __NR_close, (uint64_t) sp[1], 0, 0, 0, 0, 0);
@@ -4479,6 +4487,7 @@ int64_t kbox_syscall_trap_host_vfork_suspended_now(uint64_t child_stack,
                                            0, 0, 0);
     kbox_rewrite_vfork_guest_frame_restore();
     vfork_restore_active_guest_stack();
+    g_vfork_state = KBOX_VFORK_CLOSED;
     return rc;
 }
 #endif

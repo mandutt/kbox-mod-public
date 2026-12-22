@@ -402,6 +402,8 @@ void kbox_fd_table_set_guest_path_resolved(struct kbox_fd_table *t, long fd,
     if (idx < 0 || !t->paths[idx].path)
         return;
     t->paths[idx].resolved = resolved ? 1 : 0;
+    t->paths[idx].state = resolved ? KBOX_PATH_CACHE_RESOLVED
+                                   : KBOX_PATH_CACHE_UNRESOLVED;
 }
 
 static int fd_path_set(struct kbox_fd_table *t,
@@ -415,6 +417,7 @@ static int fd_path_set(struct kbox_fd_table *t,
             guest_path_release(t->paths[i].path);
             t->paths[i].path = gp;
             t->paths[i].resolved = 0;
+            t->paths[i].state = KBOX_PATH_CACHE_UNRESOLVED;
             return 0;
         }
     }
@@ -432,6 +435,7 @@ static int fd_path_set(struct kbox_fd_table *t,
     t->paths[t->path_count].fd = fd;
     t->paths[t->path_count].path = gp;
     t->paths[t->path_count].resolved = 0;
+    t->paths[t->path_count].state = KBOX_PATH_CACHE_UNRESOLVED;
     t->path_count++;
     return 0;
 }
@@ -515,6 +519,7 @@ static void fd_path_replace(struct kbox_fd_table *t,
     guest_path_release(t->paths[index].path);
     t->paths[index].path = gp;
     t->paths[index].resolved = 0;
+    t->paths[index].state = KBOX_PATH_CACHE_UNRESOLVED;
 }
 
 static void shared_guest_paths_rename(const char *old_path,
@@ -635,10 +640,14 @@ static void proc_paths_set_resolved(struct kbox_proc_fd_tables *r, int resolved)
             if (resolved == 2) {
                 const char *pp = t->paths[i].path ? t->paths[i].path->path
                                                   : NULL;
-                if (pp && strstr(pp, " (deleted)") != NULL)
+                if (pp && strstr(pp, " (deleted)") != NULL) {
                     t->paths[i].resolved = 1;
+                    t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
+                }
             } else {
                 t->paths[i].resolved = resolved ? 1 : 0;
+                t->paths[i].state = resolved ? KBOX_PATH_CACHE_RESOLVED
+                                             : KBOX_PATH_CACHE_UNRESOLVED;
             }
         }
     }
@@ -661,8 +670,10 @@ void kbox_fd_table_rename_path_prefix(struct kbox_fd_table *t,
         return;
     if (shared_path_pool()) {
         shared_guest_paths_rename(old_path, new_path);
-        for (unsigned i = 0; i < t->path_count; i++)
+        for (unsigned i = 0; i < t->path_count; i++) {
             t->paths[i].resolved = 0;
+            t->paths[i].state = KBOX_PATH_CACHE_STALE;
+        }
         return;
     }
     for (unsigned i = 0; i < t->path_count; i++) {
@@ -721,8 +732,10 @@ void kbox_fd_table_exchange_path_prefixes(struct kbox_fd_table *t,
         return;
     if (shared_path_pool()) {
         shared_guest_paths_exchange(path_a, path_b);
-        for (unsigned i = 0; i < t->path_count; i++)
+        for (unsigned i = 0; i < t->path_count; i++) {
             t->paths[i].resolved = 0;
+            t->paths[i].state = KBOX_PATH_CACHE_STALE;
+        }
         return;
     }
     for (unsigned i = 0; i < t->path_count; i++) {
@@ -810,8 +823,10 @@ void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
         shared_guest_paths_mark_deleted(path);
         for (unsigned i = 0; i < t->path_count; i++) {
             const char *pp = t->paths[i].path ? t->paths[i].path->path : NULL;
-            if (pp && strstr(pp, " (deleted)") != NULL)
+            if (pp && strstr(pp, " (deleted)") != NULL) {
                 t->paths[i].resolved = 1;
+                t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
+            }
         }
         return;
     }
@@ -838,6 +853,7 @@ void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
         guest_path_release(t->paths[i].path);
         t->paths[i].path = gp;
         t->paths[i].resolved = 1;
+        t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
     }
 }
 
@@ -1678,7 +1694,8 @@ int kbox_fd_table_clone(struct kbox_fd_table *dst,
                 dst->paths[dst->path_count].fd = src->paths[i].fd;
                 dst->paths[dst->path_count].path = gp;
                 dst->paths[dst->path_count].resolved =
-                    src->paths[i].resolved;
+                                    src->paths[i].resolved;
+                                dst->paths[dst->path_count].state = src->paths[i].state;
                 dst->path_count++;
             }
         }
@@ -2022,8 +2039,10 @@ static void proc_prune(struct kbox_proc_fd_tables *r, const struct kbox_sysnrs *
             continue;
         if (proc_pid_alive(r->slots[i].tgid)) {
             r->slots[i].dead_scans = 0;
+            r->slots[i].state = KBOX_PROC_SLOT_LIVE;
             continue;
         }
+        r->slots[i].state = KBOX_PROC_SLOT_DEAD_GRACE;
         if (r->preserve_dead) {
             /* Keep a dead parent's table for a short grace window so a late
              * ptrace fork/vfork/clone event can still clone from it, but do
@@ -2041,6 +2060,7 @@ static void proc_prune(struct kbox_proc_fd_tables *r, const struct kbox_sysnrs *
         r->slots[i].table = NULL;
         r->slots[i].tgid = 0;
         r->slots[i].dead_scans = 0;
+        r->slots[i].state = KBOX_PROC_SLOT_EMPTY;
         if (r->count > 0)
             r->count--;
     }
@@ -2067,6 +2087,7 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
         root_table->is_root = 1;
         r->slots[0].tgid = root_real;
         r->slots[0].table = root_table;
+        r->slots[0].state = KBOX_PROC_SLOT_LIVE;
         r->count = 1;
         proc_cache_put(r, root_real, root_table);
     }
@@ -2176,6 +2197,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     r->slots[slot].tgid = tgid;
     r->slots[slot].table = nt;
     r->slots[slot].dead_scans = 0;
+    r->slots[slot].state = KBOX_PROC_SLOT_LIVE;
     proc_hash_put(r, tgid, slot);
     r->count++;
     proc_cache_put(r, pid, nt);
@@ -2260,6 +2282,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     r->slots[slot].tgid = child_tgid;
     r->slots[slot].table = nt;
     r->slots[slot].dead_scans = 0;
+    r->slots[slot].state = KBOX_PROC_SLOT_LIVE;
     proc_hash_put(r, child_tgid, slot);
     r->count++;
     proc_cache_put(r, child_pid, nt);
@@ -2318,6 +2341,7 @@ void kbox_proc_fd_fork_watch_destroy(struct kbox_proc_fd_fork_watch *w)
     w->before = NULL;
     w->n_before = 0;
     w->active = 0;
+    w->state = KBOX_FORK_WATCH_IDLE;
 }
 
 void kbox_proc_fd_fork_watch_begin(struct kbox_proc_fd_tables *r,
@@ -2341,6 +2365,7 @@ void kbox_proc_fd_fork_watch_begin(struct kbox_proc_fd_tables *r,
     w->before = before;
     w->n_before = n;
     w->active = 1;
+    w->state = KBOX_FORK_WATCH_ACTIVE;
 }
 
 /* Poll for a child PID that was absent from the pre-response snapshot.  A new
@@ -2358,6 +2383,7 @@ int kbox_proc_fd_fork_watch_wait_cb(struct kbox_proc_fd_tables *r,
     KBOX_FD_WRITE_GUARD;
     if (!r || !w || !w->active)
         return 0;
+    w->state = KBOX_FORK_WATCH_WAITING;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
@@ -2381,6 +2407,7 @@ int kbox_proc_fd_fork_watch_wait_cb(struct kbox_proc_fd_tables *r,
         }
         free(kids);
         if (found_new) {
+            w->state = KBOX_FORK_WATCH_DONE;
             kbox_proc_fd_fork_watch_destroy(w);
             return created;
         }
@@ -2394,6 +2421,7 @@ int kbox_proc_fd_fork_watch_wait_cb(struct kbox_proc_fd_tables *r,
         struct timespec ts = {0, 200000L}; /* 0.2 ms */
         nanosleep(&ts, NULL);
     }
+    w->state = KBOX_FORK_WATCH_DONE;
     kbox_proc_fd_fork_watch_destroy(w);
     return 0;
 }
@@ -2459,6 +2487,7 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
         r->slots[i].table = NULL;
         r->slots[i].tgid = 0;
         r->slots[i].dead_scans = 0;
+        r->slots[i].state = KBOX_PROC_SLOT_EMPTY;
     }
     free(r->slots);
     r->slots = NULL;

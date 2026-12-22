@@ -774,6 +774,7 @@ void kbox_dispatch_save_guest_mem_ctx(
     out->active_backend = ctx->active_guest_mem_backend;
     out->guest_backend = ctx->guest_mem_backend;
     out->guest_ops = ctx->guest_mem_ops;
+    out->bind_state = ctx->dispatch_bind_state;
 }
 
 void kbox_dispatch_restore_guest_mem_ctx(
@@ -786,6 +787,7 @@ void kbox_dispatch_restore_guest_mem_ctx(
     ctx->active_guest_mem_backend = saved->active_backend;
     ctx->guest_mem_backend = saved->guest_backend;
     ctx->guest_mem_ops = saved->guest_ops;
+    ctx->dispatch_bind_state = KBOX_DISPATCH_BIND_RESTORED;
 }
 
 static void dispatch_sync_process_cwd(struct kbox_supervisor_ctx *ctx)

@@ -209,6 +209,24 @@ static void send_error(const char *id, const char *msg) {
 }
 
 /* ---------- jobs ---------- */
+enum kbox_agent_job_state {
+    KBOX_AGENT_JOB_FREE = 0,
+    KBOX_AGENT_JOB_PREPARING,
+    KBOX_AGENT_JOB_RUNNING,
+    KBOX_AGENT_JOB_TERMINATING,
+    KBOX_AGENT_JOB_KILLING,
+    KBOX_AGENT_JOB_REAPED,
+    KBOX_AGENT_JOB_DRAINING,
+    KBOX_AGENT_JOB_FINISHED,
+};
+
+enum kbox_agent_batch_state {
+    KBOX_AGENT_BATCH_FREE = 0,
+    KBOX_AGENT_BATCH_ACTIVE,
+    KBOX_AGENT_BATCH_ADVANCING,
+    KBOX_AGENT_BATCH_DONE,
+};
+
 typedef struct {
     int used;
     char *id;
@@ -232,7 +250,15 @@ typedef struct {
     int exit_seen;
     uint64_t exit_seen_ms;
     int batch_slot;
+    enum kbox_agent_job_state state;
 } job_t;
+
+static inline void agent_job_transition(job_t *job,
+                                        enum kbox_agent_job_state next)
+{
+    if (job)
+        job->state = next;
+}
 
 #define MAX_BATCHES 16
 #define MAX_BATCH_CMDS 64
@@ -243,6 +269,7 @@ typedef struct {
     int next;
     buf_t payloads[MAX_BATCH_CMDS];
     char *ids[MAX_BATCH_CMDS];
+    enum kbox_agent_batch_state state;
 } batch_t;
 static batch_t g_batches[MAX_BATCHES];
 static void batch_advance(int slot, int code, unsigned char flags);
@@ -272,6 +299,7 @@ static job_t *alloc_job(void) {
             g_jobs[i].err_fd = -1;
             g_jobs[i].batch_slot = -1;
             g_jobs[i].used = 1;
+            g_jobs[i].state = KBOX_AGENT_JOB_PREPARING;
             return &g_jobs[i];
         }
     }
@@ -435,6 +463,7 @@ static void begin_kill(job_t *job, int timed_out, int cancelled) {
     if (cancelled) job->cancelled = 1;
     if (!job->term_sent) {
         job->term_sent = 1;
+        agent_job_transition(job, KBOX_AGENT_JOB_TERMINATING);
         signal_job(job, SIGTERM);
         job->kill_set = 1;
         job->kill_ms = now_ms() + 500;
@@ -443,6 +472,7 @@ static void begin_kill(job_t *job, int timed_out, int cancelled) {
 
 static void finish_job(job_t *job) {
     int code = -1, sig = 0;
+    agent_job_transition(job, KBOX_AGENT_JOB_FINISHED);
     if (WIFEXITED(job->status)) code = WEXITSTATUS(job->status);
     else if (WIFSIGNALED(job->status)) sig = WTERMSIG(job->status);
     buf_t b = {0};
@@ -479,6 +509,7 @@ static void reap_all(void) {
         if (job) {
             job->status = st;
             job->reaped = 1;
+            agent_job_transition(job, KBOX_AGENT_JOB_REAPED);
         }
     }
 }
@@ -491,6 +522,7 @@ static void check_jobs(void) {
         if (job->deadline_set && !job->term_sent && now >= job->deadline_ms)
             begin_kill(job, 1, 0);
         if (job->kill_set && now >= job->kill_ms) {
+            agent_job_transition(job, KBOX_AGENT_JOB_KILLING);
             signal_job(job, SIGKILL);
             job->kill_set = 0;
         }
@@ -504,6 +536,7 @@ static void check_jobs(void) {
                 finish_job(job);
                 continue;
             }
+            agent_job_transition(job, KBOX_AGENT_JOB_DRAINING);
             if (!job->post_kill && now >= job->exit_seen_ms + 50) {
                 job->post_kill = 1;
                 signal_job(job, SIGKILL);
@@ -636,12 +669,14 @@ static void handle_exec(rd_t *r) {
     if (!job->id) {
         send_error(id, "out of memory");
         job->used = 0;
+        agent_job_transition(job, KBOX_AGENT_JOB_FREE);
         goto done;
     }
     envp = build_env(environ, kv, envc, id);
     if (!envp) {
         send_error(id, "out of memory");
         job->used = 0; free(job->id); job->id = NULL;
+        agent_job_transition(job, KBOX_AGENT_JOB_FREE);
         goto done;
     }
     prog = resolve_prog(envp, argv[0]);
@@ -697,6 +732,7 @@ static void handle_exec(rd_t *r) {
     close(out_p[1]);
     close(err_p[1]);
     job->pid = pid;
+    agent_job_transition(job, KBOX_AGENT_JOB_RUNNING);
     job->out_fd = out_p[0];
     job->err_fd = err_p[0];
     /* read_job_pipe() is only called after poll() reports POLLIN/HUP on these
@@ -729,6 +765,7 @@ abort_job:
     if (err_p[0] >= 0) close(err_p[0]);
     if (err_p[1] >= 0) close(err_p[1]);
     job->used = 0;
+    agent_job_transition(job, KBOX_AGENT_JOB_FREE);
     free(job->id);
     job->id = NULL;
 
@@ -757,6 +794,7 @@ static void free_batch(int slot) {
     }
     free(b->id);
     memset(b, 0, sizeof(*b));
+    b->state = KBOX_AGENT_BATCH_FREE;
 }
 
 static void send_batch_done(int slot, int code, unsigned char flags) {
@@ -772,14 +810,17 @@ static void send_batch_done(int slot, int code, unsigned char flags) {
 static void batch_advance(int slot, int code, unsigned char flags) {
     if (slot < 0 || slot >= MAX_BATCHES || !g_batches[slot].used) return;
     batch_t *b = &g_batches[slot];
+    b->state = KBOX_AGENT_BATCH_ADVANCING;
     if (code != 0 || flags != 0) {
         send_batch_done(slot, code, flags);
+        b->state = KBOX_AGENT_BATCH_DONE;
         free_batch(slot);
         return;
     }
     b->next++;
     if (b->next >= b->count) {
         send_batch_done(slot, 0, 0);
+        b->state = KBOX_AGENT_BATCH_DONE;
         free_batch(slot);
         return;
     }
@@ -789,8 +830,10 @@ static void batch_advance(int slot, int code, unsigned char flags) {
     job_t *job = find_job_id(id);
     if (job) {
         job->batch_slot = slot;
+        b->state = KBOX_AGENT_BATCH_ACTIVE;
     } else {
         send_batch_done(slot, 1, 0);
+        b->state = KBOX_AGENT_BATCH_DONE;
         free_batch(slot);
     }
 }
@@ -867,6 +910,7 @@ static void handle_batch(rd_t *r) {
         if (!b->ids[i]) { free_batch(slot); goto bad; }
     }
     b->used = 1;
+    b->state = KBOX_AGENT_BATCH_ACTIVE;
     b->next = 0;
     /* start first command */
     {
@@ -877,6 +921,7 @@ static void handle_batch(rd_t *r) {
             job->batch_slot = slot;
         } else {
             send_batch_done(slot, 1, 0);
+            b->state = KBOX_AGENT_BATCH_DONE;
             free_batch(slot);
         }
     }

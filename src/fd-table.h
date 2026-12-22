@@ -113,10 +113,17 @@ struct kbox_fd_node {
 
 struct kbox_guest_path;
 
+enum kbox_path_cache_state {
+    KBOX_PATH_CACHE_UNRESOLVED = 0,
+    KBOX_PATH_CACHE_RESOLVED,
+    KBOX_PATH_CACHE_STALE,
+};
+
 struct kbox_fd_path_entry {
     long fd;
     struct kbox_guest_path *path;
     unsigned char resolved; /* canonicalization attempted/succeeded */
+    enum kbox_path_cache_state state;
 };
 
 struct kbox_fd_table {
@@ -145,10 +152,17 @@ struct kbox_fd_table {
  * parent process table on fork, and pruned when the process exits.
  */
 #define KBOX_PROC_FD_INIT_CAP 32
+enum kbox_proc_fd_slot_state {
+    KBOX_PROC_SLOT_EMPTY = 0,
+    KBOX_PROC_SLOT_LIVE,
+    KBOX_PROC_SLOT_DEAD_GRACE,
+};
+
 struct kbox_proc_fd_slots {
     pid_t tgid;
     struct kbox_fd_table *table;
     unsigned dead_scans; /* preserve_dead grace counter for late ptrace forks */
+    enum kbox_proc_fd_slot_state state;
 };
 struct kbox_proc_fd_tables {
     int initialized;
@@ -238,11 +252,19 @@ void kbox_proc_fd_resolve_paths(struct kbox_proc_fd_tables *r,
 /* Snapshot direct children before a fork-like syscall response, then wait
  * briefly after CONTINUE for a new child to appear and pre-create its table.
  */
+enum kbox_proc_fd_fork_watch_state {
+    KBOX_FORK_WATCH_IDLE = 0,
+    KBOX_FORK_WATCH_ACTIVE,
+    KBOX_FORK_WATCH_WAITING,
+    KBOX_FORK_WATCH_DONE,
+};
+
 struct kbox_proc_fd_fork_watch {
     pid_t tgid;
     int active;
     pid_t *before;
     size_t n_before;
+    enum kbox_proc_fd_fork_watch_state state;
 };
 typedef void (*kbox_proc_fd_new_child_fn)(pid_t child, void *opaque);
 void kbox_proc_fd_fork_watch_begin(struct kbox_proc_fd_tables *r,
