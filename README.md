@@ -80,6 +80,11 @@ make check-unit
 - **커널 5.19 미만** — `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`가 없어 `NEW_LISTENER`로 fallback하며, supervisor self-signal/`raise` EINTR 한계가 남습니다.
 - **vPID 상한** — vPID table 상한은 4096이며 제약된 proot VPS cgroup `pids.max=4096`과 동일합니다.
 - **장기 soak** — 1800초 soak는 통과했지만 1시간 이상 ultra-long soak는 별도 검증 항목입니다.
+- **격리 경계** — trap/rewrite는 같은 mm에서 동작하는 in-process 모델이라 적대적 guest의 host mm 변조까지 격리하지 않습니다. 강한 격리는 seccomp supervisor가 담당합니다.
+- **통합 전용 검증** — LKL-dependent 경로(MT worker thread loop, shared journal/proc-FD가 활성인 dispatch, net slot recovery ioctl)는 integration suite로 검증하며, unit 테스트는 추출된 pure helper까지만 직접 커버합니다.
+- **테스트 환경 flake** — 공유 호스트 부하가 높으면 제약된 proot VPS suite timeout이 간헐 발생할 수 있고(단독 재실행 정상), WSL full suite는 host kernel/network 의존 flake가 있어 제약된 proot VPS suite를 acceptance 기준으로 둡니다.
+- **PID 재사용 이론 경로** — SIGKILL로 preexit 없이 종료된 뒤 host PID가 재사용되는 경로는 이론적으로 남아 있습니다. 일반 fork/exit/prune는 pidfd 검증과 cache drop으로 커버합니다.
+- **vendor 소스** — `externals/minislirp`는 외부 gitlink이고 로컬 warning 패치는 저장소 커밋에 포함되지 않으므로 재-fetch 시 재적용이 필요합니다.
 
 ## 라이선스
 
