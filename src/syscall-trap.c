@@ -1743,50 +1743,6 @@ static int append_ip_range(struct kbox_syscall_trap_ip_range *out,
 }
 
 
-/* Return the executable mapping that contains addr, so the trap filter can
- * allow kbox's own code (needed when the filter is applied with TSYNC and
- * kbox's worker threads also carry it). */
-static void dump_exec_maps(void)
-{
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[512];
-
-    if (!f)
-        return;
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, " r-xp"))
-            fprintf(stderr, "MODEDBG maps %s", line);
-    }
-    fclose(f);
-}
-
-static int kbox_own_text_range(uintptr_t addr, uintptr_t *start,
-                               uintptr_t *end)
-{
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[512];
-
-    if (!f)
-        return -1;
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long s, e;
-        char perms[8];
-
-        if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) != 3)
-            continue;
-        if (perms[2] != 'x')
-            continue;
-        if (addr < (uintptr_t) s || addr >= (uintptr_t) e)
-            continue;
-        *start = (uintptr_t) s;
-        *end = (uintptr_t) e;
-        fclose(f);
-        return 0;
-    }
-    fclose(f);
-    return -1;
-}
-
 int kbox_syscall_trap_internal_ip_ranges(struct kbox_syscall_trap_ip_range *out,
                                          size_t cap,
                                          size_t *count)
@@ -3361,12 +3317,6 @@ static int gmm_apply_parent_cmd(const struct kbox_gmm_cmd *c, int file_fd)
         return r < 0 ? -1 : 0;
     }
     return -1;
-}
-
-static int gmm_two_overlap(const struct kbox_gmm_seg *a,
-                           const struct kbox_gmm_seg *b)
-{
-    return a->start < b->end && b->start < a->end;
 }
 
 static int gmm_find_cover(const struct kbox_gmm_seg *arr, int n, uint64_t x)

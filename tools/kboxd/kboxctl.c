@@ -48,22 +48,6 @@ static void bput(buf_t *b, const void *data, size_t n) {
     b->len += n;
     b->p[b->len] = 0;
 }
-static void bputs(buf_t *b, const char *s) { bput(b, s, strlen(s)); }
-static void bputc(buf_t *b, char c) { bput(b, &c, 1); }
-static void bjstr(buf_t *b, const char *s) {
-    bputc(b, '"');
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
-        if (c == '"' || c == '\\') { bputc(b, '\\'); bputc(b, (char)c); }
-        else if (c == '\n') bputs(b, "\\n");
-        else if (c == '\r') bputs(b, "\\r");
-        else if (c == '\t') bputs(b, "\\t");
-        else if (c < 0x20) { char tmp[8]; snprintf(tmp, sizeof(tmp), "\\u%04x", c); bputs(b, tmp); }
-        else bputc(b, (char)c);
-    }
-    bputc(b, '"');
-}
-
 static int write_all(int fd, const void *data, size_t n) {
     const char *p = data;
     while (n) {
@@ -74,139 +58,6 @@ static int write_all(int fd, const void *data, size_t n) {
     }
     return 0;
 }
-static int read_exact(int fd, void *data, size_t n) {
-    char *p = data;
-    while (n) {
-        ssize_t r = read(fd, p, n);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        if (r == 0) return 1;
-        p += r; n -= (size_t)r;
-    }
-    return 0;
-}
-static int send_frame(int fd, const buf_t *b) {
-    uint32_t n = (uint32_t)b->len;
-    unsigned char hdr[4] = { (unsigned char)(n >> 24), (unsigned char)(n >> 16),
-                             (unsigned char)(n >> 8), (unsigned char)n };
-    if (write_all(fd, hdr, 4) < 0) return -1;
-    return write_all(fd, b->p, b->len);
-}
-static int recv_frame(int fd, buf_t *out) {
-    unsigned char hdr[4];
-    int r = read_exact(fd, hdr, 4);
-    if (r != 0) return r;
-    uint32_t n = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
-                 ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
-    if (n > MAX_FRAME) return -1;
-    char *p = malloc(n + 1);
-    if (!p) return -1;
-    r = read_exact(fd, p, n);
-    if (r != 0) { free(p); return r; }
-    p[n] = 0;
-    out->p = p; out->len = n; out->cap = n + 1;
-    return 0;
-}
-
-static const char b64tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static char *b64_encode(const unsigned char *in, size_t n, size_t *outlen) {
-    size_t olen = ((n + 2) / 3) * 4;
-    char *out = malloc(olen + 1);
-    if (!out) return NULL;
-    size_t i = 0, o = 0;
-    while (i + 3 <= n) {
-        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i+1] << 8) | in[i+2];
-        out[o++] = b64tab[(v >> 18) & 63]; out[o++] = b64tab[(v >> 12) & 63];
-        out[o++] = b64tab[(v >> 6) & 63];  out[o++] = b64tab[v & 63];
-        i += 3;
-    }
-    if (i < n) {
-        uint32_t v = (uint32_t)in[i] << 16;
-        if (i + 1 < n) v |= (uint32_t)in[i+1] << 8;
-        out[o++] = b64tab[(v >> 18) & 63]; out[o++] = b64tab[(v >> 12) & 63];
-        out[o++] = (i + 1 < n) ? b64tab[(v >> 6) & 63] : '=';
-        out[o++] = '=';
-    }
-    out[o] = 0; *outlen = o;
-    return out;
-}
-static int b64val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-static unsigned char *b64_decode(const char *s, size_t n, size_t *outlen) {
-    unsigned char *out = malloc(n / 4 * 3 + 4);
-    if (!out) return NULL;
-    size_t o = 0;
-    for (size_t i = 0; i + 4 <= n; i += 4) {
-        int a = b64val((unsigned char)s[i]), b = b64val((unsigned char)s[i+1]);
-        int c = s[i+2] == '=' ? -2 : b64val((unsigned char)s[i+2]);
-        int d = s[i+3] == '=' ? -2 : b64val((unsigned char)s[i+3]);
-        if (a < 0 || b < 0) break;
-        out[o++] = (unsigned char)((a << 2) | (b >> 4));
-        if (c >= 0) {
-            out[o++] = (unsigned char)(((b & 15) << 4) | (c >> 2));
-            if (d >= 0) out[o++] = (unsigned char)(((c & 3) << 6) | d);
-        }
-    }
-    *outlen = o;
-    return out;
-}
-
-/* Minimal extraction for compact JSON frames produced by kboxd. */
-static int json_str(const char *json, const char *key, char **out, size_t *outlen) {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    const char *q = p;
-    while (*q && *q != '"') {
-        if (*q == '\\' && q[1]) q += 2;
-        else q++;
-    }
-    if (*q != '"') return 0;
-    size_t n = (size_t)(q - p);
-    char *s = malloc(n + 1);
-    if (!s) return 0;
-    size_t o = 0;
-    for (const char *r = p; r < q; r++) {
-        if (*r == '\\' && r + 1 < q) {
-            r++;
-            if (*r == 'n') s[o++] = '\n';
-            else if (*r == 'r') s[o++] = '\r';
-            else if (*r == 't') s[o++] = '\t';
-            else s[o++] = *r;
-        } else s[o++] = *r;
-    }
-    s[o] = 0;
-    *out = s; *outlen = o;
-    return 1;
-}
-static int json_int(const char *json, const char *key, int *val) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    while (*p == ' ') p++;
-    if (strncmp(p, "null", 4) == 0) return 0;
-    *val = atoi(p);
-    return 1;
-}
-static int json_bool(const char *json, const char *key) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    while (*p == ' ') p++;
-    return strncmp(p, "true", 4) == 0;
-}
-
 static int g_preconnected_fd = -1;
 
 static int connect_sock(const char *path) {
@@ -226,10 +77,6 @@ static int connect_sock(const char *path) {
         perror("connect"); close(fd); return -1;
     }
     return fd;
-}
-
-static void print_frame(const char *json) {
-    printf("%s\n", json);
 }
 
 static int read_full(int fd, void *buf, size_t n);
@@ -346,100 +193,6 @@ static int simple_bin_op(const char *cmd, const char *sock) {
     free(p);
     close(fd);
     return rc;
-}
-
-static int build_exec_request(buf_t *req, char **cmd_argv, int cmd_argc,
-                              const char *cwd, char **envs, int nenv,
-                              double timeout_s, int keep,
-                              const char *stdin_b64, size_t stdin_b64_len) {
-    bputs(req, "{\"op\":\"exec\",\"argv\":[");
-    for (int k = 0; k < cmd_argc; k++) {
-        if (k) bputc(req, ',');
-        bjstr(req, cmd_argv[k]);
-    }
-    bputs(req, "],\"cwd\":"); bjstr(req, cwd);
-    bputs(req, ",\"env\":{");
-    for (int k = 0; k < nenv; k++) {
-        if (k) bputc(req, ',');
-        char *eq = strchr(envs[k], '=');
-        if (!eq) { fprintf(stderr, "bad env: %s\n", envs[k]); return -1; }
-        *eq = 0;
-        bjstr(req, envs[k]); bputc(req, ':'); bjstr(req, eq + 1);
-        *eq = '=';
-    }
-    bputs(req, "},\"timeout_ms\":");
-    if (timeout_s > 0) {
-        char tmp[64];
-        snprintf(tmp, sizeof(tmp), "%lld", (long long)(timeout_s * 1000.0 + 0.5));
-        bputs(req, tmp);
-    } else bputs(req, "null");
-    if (keep) bputs(req, ",\"keep\":true");
-    if (stdin_b64) {
-        bputs(req, ",\"stdin_b64\":\"");
-        bput(req, stdin_b64, stdin_b64_len);
-        bputc(req, '"');
-    }
-    bputc(req, '}');
-    return 0;
-}
-
-static int run_exec_request(int fd, buf_t *req) {
-    if (send_frame(fd, req) < 0) { perror("send"); free(req->p); return 1; }
-    free(req->p);
-    req->p = NULL; req->len = req->cap = 0;
-    int exit_code = 1;
-    int done = 0;
-    while (!done) {
-        buf_t fr = {0};
-        int rr = recv_frame(fd, &fr);
-        if (rr != 0) {
-            fprintf(stderr, "kboxctl: daemon closed connection\n");
-            exit_code = 1;
-            break;
-        }
-        char *t = NULL; size_t tlen = 0;
-        json_str(fr.p, "t", &t, &tlen);
-        if (t && strcmp(t, "stdout") == 0) {
-            char *d = NULL; size_t dlen = 0;
-            if (json_str(fr.p, "data", &d, &dlen)) {
-                size_t rawlen = 0;
-                unsigned char *raw = b64_decode(d, dlen, &rawlen);
-                if (raw && rawlen) write_all(1, raw, rawlen);
-                free(raw);
-            }
-            free(d);
-        } else if (t && strcmp(t, "stderr") == 0) {
-            char *d = NULL; size_t dlen = 0;
-            if (json_str(fr.p, "data", &d, &dlen)) {
-                size_t rawlen = 0;
-                unsigned char *raw = b64_decode(d, dlen, &rawlen);
-                if (raw && rawlen) write_all(2, raw, rawlen);
-                free(raw);
-            }
-            free(d);
-        } else if (t && strcmp(t, "exit") == 0) {
-            int code = 0, sig = 0;
-            int has_code = json_int(fr.p, "code", &code);
-            json_int(fr.p, "signal", &sig);
-            int timed_out = json_bool(fr.p, "timed_out");
-            if (timed_out) exit_code = 124;
-            else if (has_code) exit_code = code;
-            else if (sig) exit_code = 128 + sig;
-            else exit_code = 1;
-            done = 1;
-        } else if (t && strcmp(t, "error") == 0) {
-            char *err = NULL; size_t elen = 0;
-            if (json_str(fr.p, "error", &err, &elen)) {
-                fprintf(stderr, "kboxctl: %s\n", err);
-                free(err);
-            } else fprintf(stderr, "kboxctl: remote error\n");
-            exit_code = 1;
-            done = 1;
-        }
-        free(t);
-        free(fr.p);
-    }
-    return exit_code;
 }
 
 static void put_u32be(buf_t *b, uint32_t v) {
@@ -729,6 +482,7 @@ static int krun_rewrite_args(int *argc_io, char ***argv_io) {
         for (int i = 1; i < argc; i++) fa[i] = argv[i];
         fa[argc] = NULL;
         execv(fallback, fa);
+        free(fa);
     }
     fprintf(stderr, "krun: exec fallback %s: %s\n", fallback, strerror(errno));
     return -1;

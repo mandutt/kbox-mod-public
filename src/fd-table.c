@@ -1902,6 +1902,55 @@ static int proc_grow(struct kbox_proc_fd_tables *r, int need)
     return 0;
 }
 
+static unsigned proc_hash_index(pid_t tgid)
+{
+    return ((uint32_t) tgid * 2654435761u) >> (32 - 8);
+}
+
+static int proc_hash_find(const struct kbox_proc_fd_tables *r, pid_t tgid)
+{
+    unsigned h = proc_hash_index(tgid);
+
+    for (int n = 0; n < KBOX_PROC_FD_HASH; n++) {
+        unsigned i = (h + (unsigned) n) & (KBOX_PROC_FD_HASH - 1);
+        int s = r->hash_slot[i];
+        if (s <= 0 || s >= r->cap)
+            continue;
+        if (r->hash_tgid[i] == tgid && r->slots[s].table &&
+            r->slots[s].tgid == tgid)
+            return s;
+    }
+    return -1;
+}
+
+static void proc_hash_put(struct kbox_proc_fd_tables *r, pid_t tgid, int slot)
+{
+    unsigned h = proc_hash_index(tgid);
+
+    for (int n = 0; n < KBOX_PROC_FD_HASH; n++) {
+        unsigned i = (h + (unsigned) n) & (KBOX_PROC_FD_HASH - 1);
+        if (r->hash_slot[i] == 0 || r->hash_slot[i] == slot) {
+            r->hash_tgid[i] = tgid;
+            r->hash_slot[i] = slot;
+            return;
+        }
+    }
+}
+
+static int proc_find_slot(struct kbox_proc_fd_tables *r, pid_t tgid)
+{
+    int slot = proc_hash_find(r, tgid);
+    if (slot >= 0)
+        return slot;
+    for (int i = 1; i < r->cap; i++) {
+        if (r->slots[i].table && r->slots[i].tgid == tgid) {
+            proc_hash_put(r, tgid, i);
+            return i;
+        }
+    }
+    return -1;
+}
+
 static void proc_prune(struct kbox_proc_fd_tables *r, const struct kbox_sysnrs *s)
 {
     for (int i = 1; i < r->cap; i++) {
@@ -1995,16 +2044,15 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
         r->cache_next = (r->cache_next + 1) % 8;
         return root;
     }
-    for (int i = 1; i < r->cap; i++) {
-        if (r->slots[i].table && r->slots[i].tgid == tgid) {
-            struct kbox_fd_table *t = r->slots[i].table;
-            if (t->current_owner != tgid)
-                t->current_owner = tgid;
-            r->cache_pid[r->cache_next] = pid;
-            r->cache_table[r->cache_next] = t;
-            r->cache_next = (r->cache_next + 1) % 8;
-            return t;
-        }
+    int found = proc_find_slot(r, tgid);
+    if (found >= 0) {
+        struct kbox_fd_table *t = r->slots[found].table;
+        if (t->current_owner != tgid)
+            t->current_owner = tgid;
+        r->cache_pid[r->cache_next] = pid;
+        r->cache_table[r->cache_next] = t;
+        r->cache_next = (r->cache_next + 1) % 8;
+        return t;
     }
     /* Prune dead process tables periodically. */
     if ((r->next_prune++ % 32) == 0)
@@ -2064,6 +2112,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     r->slots[slot].tgid = tgid;
     r->slots[slot].table = nt;
     r->slots[slot].dead_scans = 0;
+    proc_hash_put(r, tgid, slot);
     r->count++;
     r->cache_pid[r->cache_next] = pid;
     r->cache_table[r->cache_next] = nt;
@@ -2100,20 +2149,15 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     pid_t child_tgid = kbox_proc_fd_host_tgid(child_pid);
     if (child_tgid <= 0)
         child_tgid = child_pid;
-    for (int i = 0; i < r->cap; i++) {
-        if (r->slots[i].table && r->slots[i].tgid == child_tgid)
-            return 0;
-    }
+    if (r->slots[0].tgid == child_tgid || proc_find_slot(r, child_tgid) >= 0)
+        return 0;
     const struct kbox_fd_table *pt = NULL;
     if (r->slots[0].tgid == parent_tgid)
         pt = r->slots[0].table;
     else {
-        for (int i = 1; i < r->cap; i++) {
-            if (r->slots[i].table && r->slots[i].tgid == parent_tgid) {
-                pt = r->slots[i].table;
-                break;
-            }
-        }
+        int pslot = proc_find_slot(r, parent_tgid);
+        if (pslot >= 0)
+            pt = r->slots[pslot].table;
     }
     if (!pt)
         return 0;
@@ -2154,6 +2198,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     r->slots[slot].tgid = child_tgid;
     r->slots[slot].table = nt;
     r->slots[slot].dead_scans = 0;
+    proc_hash_put(r, child_tgid, slot);
     r->count++;
     r->cache_pid[r->cache_next] = child_pid;
     r->cache_table[r->cache_next] = nt;

@@ -1080,11 +1080,23 @@ static int open_listener(void) {
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    if (strlen(g_sock) >= sizeof(sa.sun_path)) return -1;
+    if (strlen(g_sock) >= sizeof(sa.sun_path)) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+        return -1;
+    }
     strcpy(sa.sun_path, g_sock);
-    if (bind(g_listen_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) return -1;
+    if (bind(g_listen_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+        return -1;
+    }
     chmod(g_sock, 0600);
-    if (listen(g_listen_fd, 64) < 0) return -1;
+    if (listen(g_listen_fd, 64) < 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+        return -1;
+    }
     fcntl(g_listen_fd, F_SETFL, fcntl(g_listen_fd, F_GETFL) | O_NONBLOCK);
     return 0;
 }

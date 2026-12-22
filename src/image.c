@@ -49,26 +49,9 @@ int kbox_trap_windows_covered;
 #include "shadow-fd.h"
 #include "state-slot.h"
 #include "syscall-trap.h"
+#include "exec-debug.h"
 #ifdef KBOX_HAS_WEB
 #include "web.h"
-
-
-static void kbox_dump_transfer(const char *tag,
-                               const struct kbox_loader_transfer_state *t)
-{
-    const unsigned char *code = (const unsigned char *) (uintptr_t) t->pc;
-    const unsigned long *words = (const unsigned long *) (uintptr_t) t->sp;
-    int i;
-
-    fprintf(stderr, "DUMP %s code:", tag);
-    for (i = 0; i < 16; i++)
-        fprintf(stderr, " %02x", code[i]);
-    fprintf(stderr, "\nDUMP %s stack:", tag);
-    for (i = 0; i < 6; i++)
-        fprintf(stderr, " %#lx", words[i]);
-    fprintf(stderr, "\n");
-}
-
 #endif
 
 
@@ -812,7 +795,7 @@ install_exec_filter_and_transfer(
     if (install_filter(host_nrs, ranges, range_count) < 0)
         return -1;
 
-    if (getenv("KBOX_EXEC_DEBUG"))
+    if (getenv("KBOX_EXEC_DEBUG")) {
         fprintf(stderr,
                 "TRANSFER launch pc=%#lx sp=%#lx entry=[%#lx,%#lx) stack=[%#lx,%#lx)"
                 " pc_in=%d sp_in=%d\n",
@@ -825,9 +808,8 @@ install_exec_filter_and_transfer(
                     transfer->pc < transfer->entry_map_end,
                 transfer->sp >= transfer->stack_map_start &&
                     transfer->sp < transfer->stack_map_end);
-
-        if (getenv("KBOX_EXEC_DEBUG"))
         kbox_dump_transfer("launch", transfer);
+    }
     kbox_loader_transfer_to_guest(transfer);
 }
 

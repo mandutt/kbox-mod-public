@@ -31,23 +31,7 @@
 #include "vpid.h"
 #include "syscall-trap-signal.h"
 #include "syscall-trap.h"
-
-
-static void kbox_dump_transfer(const char *tag,
-                               const struct kbox_loader_transfer_state *t)
-{
-    const unsigned char *code = (const unsigned char *) (uintptr_t) t->pc;
-    const unsigned long *words = (const unsigned long *) (uintptr_t) t->sp;
-    int i;
-
-    fprintf(stderr, "DUMP %s code:", tag);
-    for (i = 0; i < 16; i++)
-        fprintf(stderr, " %02x", code[i]);
-    fprintf(stderr, "\nDUMP %s stack:", tag);
-    for (i = 0; i < 6; i++)
-        fprintf(stderr, " %#lx", words[i]);
-    fprintf(stderr, "\n");
-}
+#include "exec-debug.h"
 
 
 /* AT_EMPTY_PATH flag for execveat: indicates fexecve() usage. Defined here to
@@ -1200,9 +1184,8 @@ filter_done:
     /* Transfer control to the new binary.  This is noreturn. */
     __atomic_store_n(&kbox_dispatch_alt_required, 0, __ATOMIC_RELEASE);
     kbox_syscall_trap_vfork_child_exec();
-    if (getenv("KBOX_EXEC_DEBUG"))
+    if (getenv("KBOX_EXEC_DEBUG")) {
         fprintf(stderr, "EXECDBG transfer now\n");
-    if (getenv("KBOX_EXEC_DEBUG"))
         fprintf(stderr,
                 "TRANSFER exec pc=%#lx sp=%#lx entry=[%#lx,%#lx) stack=[%#lx,%#lx)"
                 " pc_in=%d sp_in=%d\n",
@@ -1216,8 +1199,8 @@ filter_done:
                     launch.transfer.pc < launch.transfer.entry_map_end,
                 launch.transfer.sp >= launch.transfer.stack_map_start &&
                     launch.transfer.sp < launch.transfer.stack_map_end);
-        if (getenv("KBOX_EXEC_DEBUG"))
         kbox_dump_transfer("exec", &launch.transfer);
+    }
     kbox_loader_transfer_to_guest(&launch.transfer);
 
 fail_arena:
@@ -1906,7 +1889,7 @@ static int exec_redirect_script(struct kbox_supervisor_ctx *ctx,
 
     /* busybox picks the applet from basename(argv[0]); /proc/self/fd/N would
      * give "N".  Use a host-side symlink named after the interpreter instead. */
-    char linkdir[128], linkpath[192], target[64], shebang_path[192];
+    char linkdir[128], linkpath[512], target[64], shebang_path[512];
     const char *base = strrchr(interp, '/');
     int linked = 0;
 

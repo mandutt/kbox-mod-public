@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -335,6 +336,8 @@ static void test_proc_fd_registry_grow_and_preexit(void)
         struct kbox_fd_table *t = kbox_proc_fd_for(&reg, kids[i], NULL);
         ASSERT_TRUE(t != NULL);
         ASSERT_EQ(t->tgid, kids[i]);
+        struct kbox_fd_table *again = kbox_proc_fd_for(&reg, kids[i], NULL);
+        ASSERT_TRUE(again == t);
     }
     ASSERT_TRUE(reg.cap > KBOX_PROC_FD_INIT_CAP);
     int before = reg.count;
@@ -536,6 +539,54 @@ static void test_fd_table_mark_deleted(void)
     kbox_fd_table_destroy(&t, NULL);
 }
 
+struct proc_fd_thread_arg {
+    struct kbox_proc_fd_tables *reg;
+    pid_t pid;
+    int failures;
+};
+
+static void *proc_fd_thread_main(void *opaque)
+{
+    struct proc_fd_thread_arg *a = (struct proc_fd_thread_arg *) opaque;
+
+    for (int i = 0; i < 2000; i++) {
+        struct kbox_fd_table *t = kbox_proc_fd_for(a->reg, a->pid, NULL);
+        if (!t || t->tgid != a->pid)
+            a->failures++;
+    }
+    return NULL;
+}
+
+static void test_proc_fd_lookup_concurrent(void)
+{
+    struct kbox_fd_table root;
+    struct kbox_proc_fd_tables reg;
+    pthread_t th[2];
+    struct proc_fd_thread_arg args[2];
+
+    kbox_fd_table_init(&root);
+    ASSERT_EQ(kbox_proc_fd_init(&reg, getpid(), &root), 0);
+    pid_t child = fork();
+    ASSERT_TRUE(child >= 0);
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    for (int i = 0; i < 2; i++) {
+        args[i].reg = &reg;
+        args[i].pid = child;
+        args[i].failures = 0;
+        ASSERT_EQ(pthread_create(&th[i], NULL, proc_fd_thread_main, &args[i]), 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        pthread_join(th[i], NULL);
+        ASSERT_EQ(args[i].failures, 0);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    kbox_proc_fd_destroy_all(&reg, NULL);
+}
+
 void test_fd_table_init(void)
 {
     TEST_REGISTER(test_fd_table_init_zeros);
@@ -565,4 +616,5 @@ void test_fd_table_init(void)
     TEST_REGISTER(test_fd_table_mark_deleted);
     TEST_REGISTER(test_proc_fd_clone_from_dead_parent);
     TEST_REGISTER(test_proc_fd_resolve_paths);
+    TEST_REGISTER(test_proc_fd_lookup_concurrent);
 }

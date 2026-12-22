@@ -185,7 +185,7 @@ static void shadow_cleanup_stale_files(void)
     while ((de = readdir(d)) != NULL) {
         if (strncmp(de->d_name, ".kbox-mmap-shadow-", 18) != 0)
             continue;
-        char path[256];
+        char path[512];
         snprintf(path, sizeof(path), "/tmp/%s", de->d_name);
         if (shadow_lock_find(path))
             continue;
