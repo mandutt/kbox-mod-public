@@ -367,10 +367,10 @@ static int send_agent_frame(int type, const unsigned char *payload, size_t len) 
     return rc;
 }
 
-static void send_agent_exec(const char *id, int argc, char **argv, const char *cwd,
-                            uint32_t timeout_ms, const unsigned char *stdin_data,
-                            size_t stdin_len, int has_stdin,
-                            int nenv, char **keys, char **vals) {
+static int send_agent_exec(const char *id, int argc, char **argv, const char *cwd,
+                           uint32_t timeout_ms, const unsigned char *stdin_data,
+                           size_t stdin_len, int has_stdin,
+                           int nenv, char **keys, char **vals) {
     buf_t p = {0};
     bput_str(&p, id);
     bput_str(&p, cwd);
@@ -386,8 +386,9 @@ static void send_agent_exec(const char *id, int argc, char **argv, const char *c
         bput_str(&p, keys[i]);
         bput_str(&p, vals[i]);
     }
-    send_agent_frame(AG_EXEC, p.p, p.len);
+    int rc = send_agent_frame(AG_EXEC, p.p, p.len);
     free_buf(&p);
+    return rc;
 }
 
 static void send_agent_cancel(const char *id) {
@@ -864,14 +865,23 @@ bdone:
         job_t *nj = find_job(jid);
         if (nj) nj->suppress_started = 1;
     }
+    int sent;
     if (id[0]) {
         /* Client selected the job id, so the validated request payload already
          * has the exact AG_EXEC wire shape.  Forward it without rebuilding the
          * argv/env encoding. */
-        send_agent_frame(AG_EXEC, payload, plen);
+        sent = send_agent_frame(AG_EXEC, payload, plen);
     } else {
-        send_agent_exec(jid, (int)argc, argv, cwd, timeout, stdin_data,
-                        (size_t)stdin_len, has_stdin, (int)envc, keys, vals);
+        sent = send_agent_exec(jid, (int)argc, argv, cwd, timeout, stdin_data,
+                               (size_t)stdin_len, has_stdin, (int)envc, keys, vals);
+    }
+    if (sent < 0) {
+        job_t *nj = find_job(jid);
+        if (nj) remove_job(nj);
+        buf_t e = {0};
+        bput_str(&e, jid); bput_str(&e, "agent write failed");
+        client_queue_frame(c, CLI_ERROR, e.p, e.len);
+        free_buf(&e);
     }
     goto done;
 err:

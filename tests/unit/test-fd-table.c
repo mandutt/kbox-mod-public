@@ -587,6 +587,41 @@ static void test_proc_fd_lookup_concurrent(void)
     kbox_proc_fd_destroy_all(&reg, NULL);
 }
 
+static void test_proc_fd_hash_prune(void)
+{
+    struct kbox_fd_table root;
+    struct kbox_proc_fd_tables reg;
+
+    kbox_fd_table_init(&root);
+    ASSERT_EQ(kbox_proc_fd_init(&reg, getpid(), &root), 0);
+    pid_t a = fork();
+    ASSERT_TRUE(a >= 0);
+    if (a == 0) { pause(); _exit(0); }
+    struct kbox_fd_table *ta = kbox_proc_fd_for(&reg, a, NULL);
+    ASSERT_TRUE(ta != NULL);
+    ASSERT_EQ(reg.count, 2);
+    kill(a, SIGKILL);
+    waitpid(a, NULL, 0);
+    reg.next_prune = 32;
+    pid_t b = fork();
+    ASSERT_TRUE(b >= 0);
+    if (b == 0) { pause(); _exit(0); }
+    struct kbox_fd_table *tb = kbox_proc_fd_for(&reg, b, NULL);
+    ASSERT_TRUE(tb != NULL);
+    ASSERT_EQ(reg.count, 2);
+    int stale = 0, b_hash = 0;
+    for (int i = 0; i < KBOX_PROC_FD_HASH; i++) {
+        if (reg.hash_slot[i] != 0 && reg.hash_tgid[i] == a) stale = 1;
+        if (reg.hash_slot[i] != 0 && reg.hash_tgid[i] == b) b_hash = 1;
+    }
+    if (b != a)
+        ASSERT_EQ(stale, 0);
+    ASSERT_EQ(b_hash, 1);
+    kill(b, SIGKILL);
+    waitpid(b, NULL, 0);
+    kbox_proc_fd_destroy_all(&reg, NULL);
+}
+
 void test_fd_table_init(void)
 {
     TEST_REGISTER(test_fd_table_init_zeros);
@@ -617,4 +652,5 @@ void test_fd_table_init(void)
     TEST_REGISTER(test_proc_fd_clone_from_dead_parent);
     TEST_REGISTER(test_proc_fd_resolve_paths);
     TEST_REGISTER(test_proc_fd_lookup_concurrent);
+    TEST_REGISTER(test_proc_fd_hash_prune);
 }

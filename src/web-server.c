@@ -215,6 +215,9 @@ static void send_response(int fd,
     case 405:
         status_text = "Method Not Allowed";
         break;
+    case 403:
+        status_text = "Forbidden";
+        break;
     default:
         status_text = "Internal Server Error";
         break;
@@ -374,6 +377,24 @@ static const char *content_type_for(const char *path)
 
 /* Route dispatch. */
 
+static int web_peer_is_loopback(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+
+    if (getpeername(fd, (struct sockaddr *) &ss, &sl) != 0)
+        return 0;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *) &ss;
+        return ntohl(sin->sin_addr.s_addr) == INADDR_LOOPBACK;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) &ss;
+        return IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr);
+    }
+    return 0;
+}
+
 /* Handle a single HTTP request.
  * Returns 0 if the connection should be closed, 1 if kept alive (SSE).
  */
@@ -480,6 +501,12 @@ static int handle_request(struct kbox_web_ctx *ctx,
     if (strcmp(req->path, "/api/control") == 0) {
         if (strcmp(req->method, "POST") != 0)
             return send_405(fd), 0;
+        if (!web_peer_is_loopback(fd) &&
+            !getenv("KBOX_WEB_CONTROL_ALLOW_REMOTE")) {
+            const char *body = "{\"error\":\"forbidden\"}";
+            send_response(fd, 403, "application/json", body, (int) strlen(body));
+            return 0;
+        }
 
         /* Parse action from POST body */
         pthread_mutex_lock(&ctx->lock);

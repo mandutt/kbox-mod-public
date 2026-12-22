@@ -633,6 +633,11 @@ static void handle_exec(rd_t *r) {
         goto done;
     }
     job->id = strdup(id);
+    if (!job->id) {
+        send_error(id, "out of memory");
+        job->used = 0;
+        goto done;
+    }
     envp = build_env(environ, kv, envc, id);
     if (!envp) {
         send_error(id, "out of memory");

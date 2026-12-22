@@ -864,7 +864,7 @@ static void shared_path_event_apply(struct kbox_supervisor_ctx *ctx,
 
 static void shared_path_journal_sync(struct kbox_supervisor_ctx *ctx)
 {
-    static struct kbox_shared_path_event ev;
+    struct kbox_shared_path_event ev;
     uint64_t cursor;
     int rc;
 

@@ -1619,11 +1619,13 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
         const char *iv = getenv("KBOX_SHARED_KEEPER_IDLE");
         if (iv && *iv) idle_secs = atol(iv);
         if (sockpath && *sockpath) {
-            lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            struct sockaddr_un sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sun_family = AF_UNIX;
+            if (strlen(sockpath) < sizeof(sa.sun_path)) {
+                lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            }
             if (lfd >= 0) {
-                struct sockaddr_un sa;
-                memset(&sa, 0, sizeof(sa));
-                sa.sun_family = AF_UNIX;
                 snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sockpath);
                 unlink(sockpath);
                 if (bind(lfd, (struct sockaddr *) &sa, sizeof(sa)) == 0 &&
@@ -1676,6 +1678,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                              * killed-isolated path and must not reuse the
                              * keeper main thread's host task record. */
                             kbox_lkl_shared_child_reset();
+#define KEEPER_REQ_BAD() do { int badrc_ = 125; \
+    (void) write(cfd, &badrc_, sizeof(badrc_)); _exit(125); } while (0)
                             for (int k = 0; k < 3; k++)
                                 if (sfds[k] >= 0) (void) dup2(sfds[k], k);
                             for (int k = 0; k < 3; k++)
@@ -1689,41 +1693,51 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                             const char *aptr[32] = {0};
                             uint32_t clen = 0, acnt = 0, acnt_used = 0;
                             size_t off = 0;
-                            if (rn >= 4) { memcpy(&clen, buf, 4); off = 4; }
-                            if (clen > 2048 || off + clen + 4 > (size_t) rn) clen = 0;
+                            if (rn < 4) KEEPER_REQ_BAD();
+                            memcpy(&clen, buf, 4); off = 4;
+                            if (clen > 2048 || off + clen + 4 > (size_t) rn)
+                                KEEPER_REQ_BAD();
                             memcpy(cmdbuf, buf + off, clen); cmdbuf[clen] = 0; off += clen;
-                            if (off + 4 <= (size_t) rn) { memcpy(&acnt, buf + off, 4); off += 4; }
-                            if (acnt > 16) acnt = 16;
-                            for (uint32_t ai = 0; ai < acnt && off + 4 <= (size_t) rn; ai++) {
+                            memcpy(&acnt, buf + off, 4); off += 4;
+                            if (acnt > 16) KEEPER_REQ_BAD();
+                            for (uint32_t ai = 0; ai < acnt; ai++) {
+                                if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
                                 uint32_t al = 0; memcpy(&al, buf + off, 4); off += 4;
-                                if (al > 510 || off + al > (size_t) rn) break;
+                                if (al > 510 || off + al > (size_t) rn) KEEPER_REQ_BAD();
                                 memcpy(abuf[ai], buf + off, al); abuf[ai][al] = 0; off += al;
                                 aptr[acnt_used++] = abuf[ai];
                             }
                             char wdbuf[512] = "/";
                             char ebuf[32][320];
                             uint32_t wl = 0, ecnt = 0;
-                            if (off + 4 <= (size_t) rn) { memcpy(&wl, buf + off, 4); off += 4; }
-                            if (wl > 510 || off + wl > (size_t) rn) wl = 0;
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&wl, buf + off, 4); off += 4;
+                            if (wl > 510 || off + wl > (size_t) rn) KEEPER_REQ_BAD();
                             if (wl) { memcpy(wdbuf, buf + off, wl); wdbuf[wl] = 0; off += wl; }
-                            if (off + 4 <= (size_t) rn) { memcpy(&ecnt, buf + off, 4); off += 4; }
-                            if (ecnt > 32) ecnt = 32;
-                            for (uint32_t ei = 0; ei < ecnt && off + 4 <= (size_t) rn; ei++) {
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&ecnt, buf + off, 4); off += 4;
+                            if (ecnt > 32) KEEPER_REQ_BAD();
+                            for (uint32_t ei = 0; ei < ecnt; ei++) {
+                                if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
                                 uint32_t el = 0; memcpy(&el, buf + off, 4); off += 4;
-                                if (el > 318 || off + el > (size_t) rn) break;
+                                if (el > 318 || off + el > (size_t) rn) KEEPER_REQ_BAD();
                                 memcpy(ebuf[ei], buf + off, el); ebuf[ei][el] = 0; off += el;
                             }
                             uint32_t timeout_ms = 0, req_mode = 0xffffffffu;
-                            if (off + 4 <= (size_t) rn) { memcpy(&timeout_ms, buf + off, 4); off += 4; }
-                            if (off + 4 <= (size_t) rn) { memcpy(&req_mode, buf + off, 4); off += 4; }
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&timeout_ms, buf + off, 4); off += 4;
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&req_mode, buf + off, 4); off += 4;
                             char bbuf[KBOX_MAX_BIND_MOUNTS][512];
                             const char *bptr[KBOX_MAX_BIND_MOUNTS] = {0};
                             uint32_t bcnt = 0, bcnt_used = 0;
-                            if (off + 4 <= (size_t) rn) { memcpy(&bcnt, buf + off, 4); off += 4; }
-                            if (bcnt > KBOX_MAX_BIND_MOUNTS) bcnt = KBOX_MAX_BIND_MOUNTS;
-                            for (uint32_t bi = 0; bi < bcnt && off + 4 <= (size_t) rn; bi++) {
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&bcnt, buf + off, 4); off += 4;
+                            if (bcnt > KBOX_MAX_BIND_MOUNTS) KEEPER_REQ_BAD();
+                            for (uint32_t bi = 0; bi < bcnt; bi++) {
+                                if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
                                 uint32_t bl = 0; memcpy(&bl, buf + off, 4); off += 4;
-                                if (bl > 510 || off + bl > (size_t) rn) break;
+                                if (bl > 510 || off + bl > (size_t) rn) KEEPER_REQ_BAD();
                                 memcpy(bbuf[bi], buf + off, bl); bbuf[bi][bl] = 0; off += bl;
                                 bptr[bcnt_used++] = bbuf[bi];
                             }
@@ -1732,20 +1746,24 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 ca.bind_mounts[ca.bind_mount_count++] = bptr[bi];
                             }
                             uint32_t nf = args->net ? 1u : 0u;
-                            if (off + 4 <= (size_t) rn) { memcpy(&nf, buf + off, 4); off += 4; }
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&nf, buf + off, 4); off += 4;
                             ca.net = nf ? true : false;
                             uint32_t idf = 0;
-                            if (off + 4 <= (size_t) rn) { memcpy(&idf, buf + off, 4); off += 4; }
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&idf, buf + off, 4); off += 4;
                             ca.root_id = (idf & 1u) ? true : false;
                             ca.normalize = (idf & 2u) ? true : false;
                             char cidbuf[80] = "";
                             uint32_t cidl = 0;
-                            if (off + 4 <= (size_t) rn) { memcpy(&cidl, buf + off, 4); off += 4; }
-                            if (cidl > 64 || off + cidl > (size_t) rn) cidl = 0;
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&cidl, buf + off, 4); off += 4;
+                            if (cidl > 64 || off + cidl > (size_t) rn) KEEPER_REQ_BAD();
                             if (cidl) { memcpy(cidbuf, buf + off, cidl); cidbuf[cidl] = 0; off += cidl; }
                             ca.change_id = cidbuf[0] ? cidbuf : NULL;
                             uint32_t iso = 0;
-                            if (off + 4 <= (size_t) rn) { memcpy(&iso, buf + off, 4); off += 4; }
+                            if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
+                            memcpy(&iso, buf + off, 4); off += 4;
                             ca.net_isolated = iso ? true : false;
                             if (ca.net_isolated) {
                                 ca.net = true;
@@ -2021,35 +2039,47 @@ int kbox_run_image(const struct kbox_image_args *args)
             struct sockaddr_un sa;
             memset(&sa, 0, sizeof(sa));
             sa.sun_family = AF_UNIX;
-            snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sockpath);
-            if (fd >= 0 && connect(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0) {
+            int sockpath_ok = strlen(sockpath) < sizeof(sa.sun_path);
+            if (sockpath_ok)
+                snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sockpath);
+            if (fd >= 0 && sockpath_ok &&
+                connect(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0) {
                 const char *cmd = args->command ? args->command : "/bin/sh";
                 char buf[32768]; size_t pos = 0;
-                uint32_t l = (uint32_t) strlen(cmd);
+                enum { TAIL_RESERVE = 1024 };
+                size_t clen0 = strlen(cmd);
+                if (clen0 > 2048) { close(fd); return 124; }
+                uint32_t l = (uint32_t) clen0;
                 memcpy(buf + pos, &l, 4); pos += 4;
                 memcpy(buf + pos, cmd, l); pos += l;
                 uint32_t ac = (uint32_t) (args->extra_argc > 0 ? args->extra_argc : 0);
                 if (ac > 16) ac = 16;
-                memcpy(buf + pos, &ac, 4); pos += 4;
+                size_t acpos = pos;
+                pos += 4;
+                uint32_t ac_written = 0;
                 for (uint32_t ai = 0; ai < ac && args->extra_args && args->extra_args[ai]; ai++) {
-                    uint32_t al = (uint32_t) strlen(args->extra_args[ai]);
-                    if (pos + 4 + al > sizeof(buf) - 1) break;
+                    size_t al0 = strlen(args->extra_args[ai]);
+                    if (al0 > 510) break;
+                    uint32_t al = (uint32_t) al0;
+                    if (pos + 4 + al > sizeof(buf) - TAIL_RESERVE) break;
                     memcpy(buf + pos, &al, 4); pos += 4;
                     memcpy(buf + pos, args->extra_args[ai], al); pos += al;
+                    ac_written++;
                 }
+                memcpy(buf + acpos, &ac_written, 4);
                 {
                     const char *wd = args->work_dir ? args->work_dir : "/";
-                    uint32_t wl = (uint32_t) strlen(wd);
-                    if (pos + 4 + wl <= sizeof(buf)) {
-                        memcpy(buf + pos, &wl, 4); pos += 4;
-                        memcpy(buf + pos, wd, wl); pos += wl;
-                    }
+                    size_t wl0 = strlen(wd);
+                    if (wl0 > 510) wl0 = 510;
+                    uint32_t wl = (uint32_t) wl0;
+                    memcpy(buf + pos, &wl, 4); pos += 4;
+                    memcpy(buf + pos, wd, wl); pos += wl;
                     extern char **environ;
                     uint32_t ec = 0; size_t ecpos = pos;
                     pos += 4;
                     for (char **ep = environ; ep && *ep && ec < 32; ep++) {
                         uint32_t el = (uint32_t) strlen(*ep);
-                        if (el > 300 || pos + 4 + el > sizeof(buf)) continue;
+                        if (el > 300 || pos + 4 + el > sizeof(buf) - TAIL_RESERVE) continue;
                         memcpy(buf + pos, &el, 4); pos += 4;
                         memcpy(buf + pos, *ep, el); pos += el;
                         ec++;
@@ -2057,37 +2087,35 @@ int kbox_run_image(const struct kbox_image_args *args)
                     memcpy(buf + ecpos, &ec, 4);
                     const char *tv = getenv("KBOX_KEEPER_TIMEOUT_MS");
                     uint32_t tmo = (uint32_t) (tv ? atol(tv) : 0);
-                    if (pos + 4 <= sizeof(buf)) { memcpy(buf + pos, &tmo, 4); pos += 4; }
+                    memcpy(buf + pos, &tmo, 4); pos += 4;
                     uint32_t sm = (uint32_t) args->syscall_mode;
-                    if (pos + 4 <= sizeof(buf)) { memcpy(buf + pos, &sm, 4); pos += 4; }
+                    memcpy(buf + pos, &sm, 4); pos += 4;
                     uint32_t bc = 0;
                     size_t bcpos = pos;
-                    if (pos + 4 <= sizeof(buf)) { pos += 4; }
+                    pos += 4;
                     for (int bi = 0; bi < args->bind_mount_count && bi < KBOX_MAX_BIND_MOUNTS; bi++) {
                         const char *bs = args->bind_mounts[bi];
                         if (!bs) continue;
                         uint32_t bl = (uint32_t) strlen(bs);
-                        if (bl > 500 || pos + 4 + bl > sizeof(buf)) break;
+                        if (bl > 500 || pos + 4 + bl > sizeof(buf) - TAIL_RESERVE) break;
                         memcpy(buf + pos, &bl, 4); pos += 4;
                         memcpy(buf + pos, bs, bl); pos += bl;
                         bc++;
                     }
-                    if (bcpos + 4 <= sizeof(buf)) memcpy(buf + bcpos, &bc, 4);
+                    memcpy(buf + bcpos, &bc, 4);
                     uint32_t nf = args->net ? 1u : 0u;
-                    if (pos + 4 <= sizeof(buf)) { memcpy(buf + pos, &nf, 4); pos += 4; }
+                    memcpy(buf + pos, &nf, 4); pos += 4;
                     uint32_t idf = 0;
                     if (args->root_id) idf |= 1u;
                     if (args->normalize) idf |= 2u;
-                    if (pos + 4 <= sizeof(buf)) { memcpy(buf + pos, &idf, 4); pos += 4; }
+                    memcpy(buf + pos, &idf, 4); pos += 4;
                     const char *cid = args->change_id ? args->change_id : "";
                     uint32_t cidl = (uint32_t) strlen(cid);
                     if (cidl > 64) cidl = 64;
-                    if (pos + 4 + cidl <= sizeof(buf)) {
-                        memcpy(buf + pos, &cidl, 4); pos += 4;
-                        if (cidl) { memcpy(buf + pos, cid, cidl); pos += cidl; }
-                    }
+                    memcpy(buf + pos, &cidl, 4); pos += 4;
+                    if (cidl) { memcpy(buf + pos, cid, cidl); pos += cidl; }
                     uint32_t iso = (args->net_isolated || getenv("KBOX_NET_ISOLATED")) ? 1u : 0u;
-                    if (pos + 4 <= sizeof(buf)) { memcpy(buf + pos, &iso, 4); pos += 4; }
+                    memcpy(buf + pos, &iso, 4); pos += 4;
                 }
                 struct msghdr mh; memset(&mh, 0, sizeof(mh));
                 struct iovec iov = { buf, pos };

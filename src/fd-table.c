@@ -1929,10 +1929,22 @@ static void proc_hash_put(struct kbox_proc_fd_tables *r, pid_t tgid, int slot)
 
     for (int n = 0; n < KBOX_PROC_FD_HASH; n++) {
         unsigned i = (h + (unsigned) n) & (KBOX_PROC_FD_HASH - 1);
-        if (r->hash_slot[i] == 0 || r->hash_slot[i] == slot) {
+        int old = r->hash_slot[i];
+        if (old == 0 || old == slot ||
+            (old > 0 && old < r->cap && !r->slots[old].table)) {
             r->hash_tgid[i] = tgid;
             r->hash_slot[i] = slot;
             return;
+        }
+    }
+}
+
+static void proc_hash_drop(struct kbox_proc_fd_tables *r, pid_t tgid, int slot)
+{
+    for (int i = 0; i < KBOX_PROC_FD_HASH; i++) {
+        if (r->hash_slot[i] == slot && r->hash_tgid[i] == tgid) {
+            r->hash_slot[i] = 0;
+            r->hash_tgid[i] = 0;
         }
     }
 }
@@ -1971,6 +1983,7 @@ static void proc_prune(struct kbox_proc_fd_tables *r, const struct kbox_sysnrs *
             }
         }
         proc_cache_drop(r, r->slots[i].table);
+        proc_hash_drop(r, r->slots[i].tgid, i);
         kbox_fd_table_destroy(r->slots[i].table, s);
         free(r->slots[i].table);
         r->slots[i].table = NULL;
@@ -2087,12 +2100,9 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     if (ppid == root_real)
         pt = root;
     else if (ppid > 0) {
-        for (int i = 1; i < r->cap; i++) {
-            if (r->slots[i].table && r->slots[i].tgid == ppid) {
-                pt = r->slots[i].table;
-                break;
-            }
-        }
+        int pslot = proc_find_slot(r, ppid);
+        if (pslot >= 0)
+            pt = r->slots[pslot].table;
     }
     if (pt) {
         unsigned skipped = 0;
@@ -2231,13 +2241,8 @@ int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
         pid_t ctgid = kbox_proc_fd_host_tgid(child);
         if (ctgid <= 0)
             ctgid = child;
-        int exists = 0;
-        for (int i = 1; i < r->cap; i++) {
-            if (r->slots[i].table && r->slots[i].tgid == ctgid) {
-                exists = 1;
-                break;
-            }
-        }
+        int exists = (r->slots[0].tgid == ctgid) ||
+                     proc_find_slot(r, ctgid) >= 0;
         if (exists)
             continue;
         if (kbox_proc_fd_for(r, child, s))
