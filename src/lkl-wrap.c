@@ -46,6 +46,15 @@ struct kbox_shared_stack_tls {
     void *top;
 };
 
+enum kbox_shared_bootstrap_state {
+    KBOX_SHARED_BOOTSTRAP_UNPARSED = 0,
+    KBOX_SHARED_BOOTSTRAP_DISABLED,
+    KBOX_SHARED_BOOTSTRAP_PREPARING,
+    KBOX_SHARED_BOOTSTRAP_READY,
+    KBOX_SHARED_BOOTSTRAP_FAILED,
+};
+
+static enum kbox_shared_bootstrap_state g_lkl_shared_bootstrap;
 static int g_lkl_shared_enabled;
 static int g_lkl_shared_ready;
 static int g_lkl_keeper_active;
@@ -182,10 +191,16 @@ int kbox_lkl_shared_prepare(void)
         const char *v = getenv("KBOX_SHARED_LKL");
 
         g_lkl_shared_enabled = v && *v && strcmp(v, "0") != 0;
+        g_lkl_shared_bootstrap = g_lkl_shared_enabled
+                                     ? KBOX_SHARED_BOOTSTRAP_PREPARING
+                                     : KBOX_SHARED_BOOTSTRAP_DISABLED;
         parsed = 1;
     }
-    if (!g_lkl_shared_enabled)
+    if (!g_lkl_shared_enabled) {
+        g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_DISABLED;
         return 0;
+    }
+    g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_PREPARING;
 
     dl_iterate_phdr(kbox_remap_liblkl_segments, &state);
     if (!state.found || state.failed) {
@@ -193,6 +208,7 @@ int kbox_lkl_shared_prepare(void)
                 "kbox: KBOX_SHARED_LKL requires a writable liblkl.so "
                 "(found=%d failed=%d): %s\n",
                 state.found, state.failed, strerror(errno));
+        g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_FAILED;
         return -1;
     }
     if (!lkl_m1_child_reset || !lkl_m1_shared_preinit ||
@@ -202,6 +218,7 @@ int kbox_lkl_shared_prepare(void)
         fprintf(stderr,
                 "kbox: KBOX_SHARED_LKL requires the shared-LKL host "
                 "library (missing lkl_m1_* exports)\n");
+        g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_FAILED;
         return -1;
     }
     /* Create process-shared M1 arena and the LKL physical-memory memfd
@@ -223,6 +240,7 @@ int kbox_lkl_shared_prepare(void)
         fprintf(stderr, "kbox: shared stack arena mmap failed: %s\n",
                 strerror(errno));
         g_lkl_stack_arena = NULL;
+        g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_FAILED;
         return -1;
     }
     g_lkl_stack_header = g_lkl_stack_arena;
@@ -249,6 +267,7 @@ int kbox_lkl_shared_prepare(void)
             fprintf(stderr, "kbox: shared path pool mmap failed: %s\n",
                     strerror(errno));
             g_lkl_path_pool = NULL;
+            g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_FAILED;
             return -1;
         }
         g_lkl_path_pool = jp;
@@ -272,6 +291,7 @@ int kbox_lkl_shared_prepare(void)
 
     (void) pthread_atfork(NULL, NULL, kbox_shared_stack_atfork_child);
     g_lkl_shared_ready = 1;
+    g_lkl_shared_bootstrap = KBOX_SHARED_BOOTSTRAP_READY;
     return 0;
 }
 

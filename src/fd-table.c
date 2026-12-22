@@ -922,6 +922,7 @@ static void clear_fd_entry(struct kbox_fd_entry *e)
     e->sup_fd = -1;
     e->shadow_writeback = KBOX_SHADOW_WB_NONE;
     e->shadow_materialization = KBOX_SHADOW_MAT_UNMATERIALIZED;
+    e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
     e->mirror_tty = 0;
     e->listening = 0;
     e->cloexec = 0;
@@ -946,6 +947,16 @@ void kbox_fd_entry_sync_lifecycle(struct kbox_fd_entry *e)
         e->lifecycle = KBOX_FD_LIFECYCLE_SHADOW_SOCKET;
     else
         e->lifecycle = KBOX_FD_LIFECYCLE_VIRTUAL;
+    if (e->lkl_fd == -1 || e->lkl_fd == KBOX_LKL_FD_SHADOW_ONLY)
+        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
+    else if (e->host_fd == KBOX_FD_HOST_SAME_FD_SHADOW)
+        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_SAME_FD;
+    else if (e->host_fd == KBOX_FD_LOCAL_ONLY_SHADOW)
+        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_LOCAL_ONLY;
+    else if (e->host_fd >= 0)
+        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NORMAL;
+    else
+        e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
 }
 
 static inline void init_live_entry(struct kbox_fd_entry *e,
@@ -959,6 +970,7 @@ static inline void init_live_entry(struct kbox_fd_entry *e,
     e->sup_fd = -1;
     e->shadow_writeback = KBOX_SHADOW_WB_NONE;
     e->shadow_materialization = KBOX_SHADOW_MAT_UNMATERIALIZED;
+    e->shadow_hostfd_mode = KBOX_SHADOW_HOSTFD_NONE;
     e->mirror_tty = mirror_tty;
     e->listening = 0;
     e->cloexec = 0;
@@ -1895,6 +1907,7 @@ static void proc_cache_clear_slot(struct kbox_proc_fd_tables *r, int i)
     }
     r->cache_table[i] = NULL;
     r->cache_pid[i] = 0;
+    r->cache_state[i] = KBOX_PROC_CACHE_EMPTY;
 }
 
 static int proc_pidfd_open(pid_t pid)
@@ -1945,6 +1958,10 @@ static void proc_cache_put(struct kbox_proc_fd_tables *r, pid_t pid,
     r->cache_pidfd[r->cache_next] =
         (t && t->is_root) ? -1
                           : proc_pidfd_open(t && t->tgid > 0 ? t->tgid : pid);
+    r->cache_state[r->cache_next] =
+        (r->cache_pidfd[r->cache_next] >= 0 || (t && t->is_root))
+            ? KBOX_PROC_CACHE_VALID
+            : KBOX_PROC_CACHE_UNVERIFIABLE;
     r->cache_next = (r->cache_next + 1) % 8;
 }
 
@@ -2117,6 +2134,9 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
             if (!r->cache_table[i]->is_root &&
                 (r->cache_pidfd[i] < 0 ||
                  !proc_pidfd_alive(r->cache_pidfd[i]))) {
+                r->cache_state[i] = r->cache_pidfd[i] < 0
+                                        ? KBOX_PROC_CACHE_UNVERIFIABLE
+                                        : KBOX_PROC_CACHE_DEAD;
                 proc_cache_clear_slot(r, i);
                 continue;
             }

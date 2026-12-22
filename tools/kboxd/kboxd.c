@@ -95,11 +95,19 @@ typedef struct {
     enum kboxd_client_state state;
 } client_t;
 
+enum kboxd_job_state {
+    KBOX_JOB_FREE = 0,
+    KBOX_JOB_ACTIVE,
+    KBOX_JOB_START_SUPPRESSED,
+    KBOX_JOB_RUNNING,
+};
+
 typedef struct {
     int active;
     char id[128];
     int client;
     unsigned char suppress_started;
+    enum kboxd_job_state state;
 } job_t;
 
 enum kboxd_proc_state {
@@ -317,6 +325,7 @@ static job_t *add_job(const char *id, int client_idx) {
         if (!g_jobs[i].active) {
             memset(&g_jobs[i], 0, sizeof(g_jobs[i]));
             g_jobs[i].active = 1;
+            g_jobs[i].state = KBOX_JOB_ACTIVE;
             snprintf(g_jobs[i].id, sizeof(g_jobs[i].id), "%s", id);
             g_jobs[i].client = client_idx;
             return &g_jobs[i];
@@ -326,7 +335,10 @@ static job_t *add_job(const char *id, int client_idx) {
 }
 
 static void remove_job(job_t *job) {
-    if (job) memset(job, 0, sizeof(*job));
+    if (!job)
+        return;
+    job->state = KBOX_JOB_FREE;
+    memset(job, 0, sizeof(*job));
 }
 
 static void close_client(int idx) {
@@ -895,7 +907,10 @@ bdone:
     }
     if (cflags & 2) {
         job_t *nj = find_job(jid);
-        if (nj) nj->suppress_started = 1;
+        if (nj) {
+            nj->suppress_started = 1;
+            nj->state = KBOX_JOB_START_SUPPRESSED;
+        }
     }
     int sent;
     if (id[0]) {
@@ -962,7 +977,13 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
         if (rd_str(&r, &id) < 0) return;
         job_t *job = find_job(id);
         if (job) {
-            if (!(type == AG_STARTED && job->suppress_started)) {
+            int suppress_started =
+                (type == AG_STARTED && job->suppress_started);
+            if (type == AG_STARTED) {
+                job->suppress_started = 0;
+                job->state = KBOX_JOB_RUNNING;
+            }
+            if (!suppress_started) {
                 client_t *c = &g_clients[job->client];
                 if (c->active) client_queue_frame(c, type, payload, plen);
             }

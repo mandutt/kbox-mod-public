@@ -81,6 +81,13 @@ enum kbox_shadow_materialization_state {
     KBOX_SHADOW_MAT_SAME_FD = 4,
 };
 
+enum kbox_shadow_hostfd_mode {
+    KBOX_SHADOW_HOSTFD_NONE = 0,
+    KBOX_SHADOW_HOSTFD_NORMAL,
+    KBOX_SHADOW_HOSTFD_SAME_FD,
+    KBOX_SHADOW_HOSTFD_LOCAL_ONLY,
+};
+
 struct kbox_fd_entry {
     long lkl_fd;   /* LKL-internal FD, -1 if slot is free */
     long host_fd;  /* host memfd shadow / tracee FD number, -1 if none */
@@ -94,6 +101,7 @@ struct kbox_fd_entry {
                     */
     enum kbox_shadow_writeback_state shadow_writeback; /* writeback lifecycle */
     enum kbox_shadow_materialization_state shadow_materialization;
+    enum kbox_shadow_hostfd_mode shadow_hostfd_mode;
     enum kbox_fd_lifecycle_state lifecycle; /* derived explicit state */
     int mirror_tty;       /* 1 if this FD mirrors a host TTY */
     int lkl_tty;          /* 1 if this LKL FD is a tty (pty) needing deferred I/O */
@@ -170,6 +178,12 @@ struct kbox_proc_fd_tables {
     int cap;
     int count;
     int next_prune;
+    enum kbox_proc_cache_entry_state {
+        KBOX_PROC_CACHE_EMPTY = 0,
+        KBOX_PROC_CACHE_VALID,
+        KBOX_PROC_CACHE_UNVERIFIABLE,
+        KBOX_PROC_CACHE_DEAD,
+    } cache_state[8];
     pid_t cache_pid[8];
     struct kbox_fd_table *cache_table[8];
     int cache_pidfd[8];

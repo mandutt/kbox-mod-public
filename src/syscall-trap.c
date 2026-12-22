@@ -107,10 +107,12 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define kt_trap_stranded_threads (kbox_state_slot_get()->trap_stranded_threads)
 #define kt_trap_dispatch_gate_owner (kbox_state_slot_get()->trap_dispatch_gate_owner)
 #define kt_trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
+#define kt_trap_dispatch_gate_state (kbox_state_slot_get()->trap_dispatch_gate_state)
 #define kt_trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
 #define g_fallback_guest_altstack (kbox_state_slot_get()->fallback_guest_altstack)
 #define g_fallback_guest_altstack_valid (kbox_state_slot_get()->fallback_guest_altstack_valid)
 #define g_fallback_guest_altstack_on_stack (kbox_state_slot_get()->fallback_guest_altstack_on_stack)
+#define g_fallback_guest_altstack_state (kbox_state_slot_get()->fallback_guest_altstack_state)
 #define g_vfork_stack_saved (kbox_state_slot_get()->vfork_stack_saved)
 #define g_vfork_stack_lo (kbox_state_slot_get()->vfork_stack_lo)
 #define g_vfork_stack_len (kbox_state_slot_get()->vfork_stack_len)
@@ -248,6 +250,7 @@ void kbox_syscall_trap_child_reset(void)
 
     __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
+    kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     __atomic_store_n(&kt_trap_stranded_threads, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
 
@@ -312,12 +315,14 @@ void kbox_trap_dispatch_gate_enter(void)
                                         0, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&kt_trap_dispatch_gate_depth, 1, __ATOMIC_RELEASE);
+            kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_OWNED;
             return;
         }
         if (__atomic_load_n(&kt_trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) ==
             tid) {
             __atomic_fetch_add(&kt_trap_dispatch_gate_depth, 1,
                                __ATOMIC_ACQ_REL);
+            kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_RECURSIVE;
             return;
         }
         spin++;
@@ -349,10 +354,13 @@ void kbox_trap_dispatch_gate_leave(void)
     if (__atomic_load_n(&kt_trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) != tid)
         return;
     if (__atomic_fetch_sub(&kt_trap_dispatch_gate_depth, 1,
-                           __ATOMIC_ACQ_REL) > 1)
+                           __ATOMIC_ACQ_REL) > 1) {
+        kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_RECURSIVE;
         return;
+    }
     __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
+    kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     (void) trap_raw_futex(&kt_trap_dispatch_gate_owner, KBOX_FUTEX_WAKE_PRIVATE,
                           0x7fffffff);
 }
@@ -485,6 +493,7 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
     slot->guest_fs_base = 0;
     slot->slot_index = (int) (slot - trap_threads);
     slot->guest_altstack_valid = 0;
+    slot->guest_altstack_state = KBOX_TRAP_ALTSTACK_NONE;
     slot->guest_altstack_on_stack = 0;
     slot->pending_self_sig = 0;
     slot->pending_self_kind = 0;
@@ -551,6 +560,9 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
         slot->guest_altstack.ss_flags = SS_DISABLE;
     }
     slot->guest_altstack_on_stack = 0;
+    slot->guest_altstack_state = slot->guest_altstack_valid
+                                    ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                    : KBOX_TRAP_ALTSTACK_NONE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     if (!runtime->thread_state)
         runtime->thread_state = slot;
@@ -601,11 +613,16 @@ int kbox_syscall_trap_thread_bind_host(struct kbox_syscall_trap_runtime *runtime
         slot->guest_altstack_valid = 0;
     }
     slot->guest_altstack_on_stack = 0;
+    slot->guest_altstack_state = slot->guest_altstack_valid
+                                    ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                    : KBOX_TRAP_ALTSTACK_NONE;
     slot->pending_self_sig = 0;
     slot->pending_self_kind = 0;
     slot->pending_self_tgid = 0;
     slot->pending_self_tid = 0;
+    slot->pending_self_state = KBOX_TRAP_PENDING_SELF_IDLE;
     slot->pending_sigmask_apply = 0;
+    slot->pending_sigmask_state = KBOX_TRAP_SIGMASK_APPLY_CLEAN;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
     trap_thread_ctx_setup(slot, runtime);
     tls_bound_thread = slot;
@@ -852,6 +869,7 @@ void kbox_rewrite_fs_leave(uint64_t saved)
         ptgid = th->pending_self_tgid;
         ptid = th->pending_self_tid;
         th->pending_self_sig = 0;
+        th->pending_self_state = KBOX_TRAP_PENDING_SELF_IDLE;
         th->pending_self_kind = 0;
         th->pending_self_tgid = 0;
         th->pending_self_tid = 0;
@@ -859,6 +877,7 @@ void kbox_rewrite_fs_leave(uint64_t saved)
     if (th && th->pending_sigmask_apply) {
         papply = th->emulated_sigmask;
         th->pending_sigmask_apply = 0;
+        th->pending_sigmask_state = KBOX_TRAP_SIGMASK_APPLY_CLEAN;
         papply_set = 1;
     }
     kbox_trap_dispatch_gate_leave();
@@ -3582,6 +3601,7 @@ int kbox_syscall_trap_set_altstack(const void *in)
             return -EPERM;
         memcpy(&th->guest_altstack, in, sizeof(th->guest_altstack));
         th->guest_altstack_valid = 1;
+        th->guest_altstack_state = KBOX_TRAP_ALTSTACK_INSTALLED;
         return 0;
     }
     {
@@ -3592,6 +3612,7 @@ int kbox_syscall_trap_set_altstack(const void *in)
             memcpy(&rt->thread_state->guest_altstack, in,
                    sizeof(rt->thread_state->guest_altstack));
             rt->thread_state->guest_altstack_valid = 1;
+            rt->thread_state->guest_altstack_state = KBOX_TRAP_ALTSTACK_INSTALLED;
             return 0;
         }
     }
@@ -3599,6 +3620,7 @@ int kbox_syscall_trap_set_altstack(const void *in)
         return -EPERM;
     memcpy(&g_fallback_guest_altstack, in, sizeof(g_fallback_guest_altstack));
     g_fallback_guest_altstack_valid = 1;
+    g_fallback_guest_altstack_state = KBOX_TRAP_ALTSTACK_INSTALLED;
     return 0;
 }
 
@@ -3622,16 +3644,25 @@ void kbox_syscall_trap_set_altstack_on_stack(int on)
 
     if (th) {
         th->guest_altstack_on_stack = on;
+        th->guest_altstack_state = on ? KBOX_TRAP_ALTSTACK_ON_STACK
+            : (th->guest_altstack_valid ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                        : KBOX_TRAP_ALTSTACK_NONE);
         return;
     }
     {
         struct kbox_syscall_trap_runtime *rt = load_active_trap_runtime();
         if (rt && rt->thread_state) {
             rt->thread_state->guest_altstack_on_stack = on;
+            rt->thread_state->guest_altstack_state = on ? KBOX_TRAP_ALTSTACK_ON_STACK
+                : (rt->thread_state->guest_altstack_valid ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                                          : KBOX_TRAP_ALTSTACK_NONE);
             return;
         }
     }
     g_fallback_guest_altstack_on_stack = on;
+    g_fallback_guest_altstack_state = on ? KBOX_TRAP_ALTSTACK_ON_STACK
+        : (g_fallback_guest_altstack_valid ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                           : KBOX_TRAP_ALTSTACK_NONE);
 }
 
 void kbox_syscall_trap_queue_self_signal(int kind, pid_t tgid, pid_t tid,
@@ -3642,6 +3673,7 @@ void kbox_syscall_trap_queue_self_signal(int kind, pid_t tgid, pid_t tid,
     if (!th)
         return;
     th->pending_self_sig = sig;
+    th->pending_self_state = KBOX_TRAP_PENDING_SELF_QUEUED;
     th->pending_self_kind = kind;
     th->pending_self_tgid = tgid;
     th->pending_self_tid = tid;
@@ -3651,8 +3683,10 @@ void kbox_syscall_trap_mark_sigmask_apply(void)
 {
     struct kbox_trap_thread_state *th = trap_thread_from_override_or_tid();
 
-    if (th)
+    if (th) {
         th->pending_sigmask_apply = 1;
+        th->pending_sigmask_state = KBOX_TRAP_SIGMASK_APPLY_PENDING;
+    }
 }
 
 static int kbox_guest_addr_is_code(uint64_t addr)
@@ -3962,10 +3996,16 @@ static struct kbox_trap_thread_state *clone_vm_child_thread_setup(
     cth->signal_state = KBOX_TRAP_SIGNAL_IDLE;
     cth->emulated_pending = (sigset_t) {0};
     cth->pending_self_sig = 0;
+    cth->pending_self_state = KBOX_TRAP_PENDING_SELF_IDLE;
     cth->pending_self_kind = 0;
     cth->pending_self_tgid = 0;
     cth->pending_self_tid = 0;
     cth->pending_sigmask_apply = 0;
+    cth->pending_sigmask_state = KBOX_TRAP_SIGMASK_APPLY_CLEAN;
+    cth->guest_altstack_on_stack = 0;
+    cth->guest_altstack_state = cth->guest_altstack_valid
+                                    ? KBOX_TRAP_ALTSTACK_INSTALLED
+                                    : KBOX_TRAP_ALTSTACK_NONE;
     kbox_syscall_trap_thread_setup_altstack(cth);
     __atomic_store_n(&cth->tid, cth->tid, __ATOMIC_RELEASE);
     child_rt->thread_state = cth;
@@ -3991,6 +4031,7 @@ static int clone_vm_child_main(void *arg)
     slot->trap_stranded_threads = 0;
     slot->trap_dispatch_gate_owner = 0;
     slot->trap_dispatch_gate_depth = 0;
+    slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     slot->trap_alt_stack_busy = 0;
     slot->vfork_parent_active = 0;
     slot->vfork_state = KBOX_VFORK_IDLE;
@@ -4182,6 +4223,7 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack,
     child_slot->trap_stranded_threads = 0;
     child_slot->trap_dispatch_gate_owner = 0;
     child_slot->trap_dispatch_gate_depth = 0;
+    child_slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     child_slot->trap_alt_stack_busy = 0;
     child_slot->vfork_parent_active = 0;
     child_slot->vfork_state = KBOX_VFORK_IDLE;

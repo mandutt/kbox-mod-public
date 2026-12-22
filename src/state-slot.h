@@ -30,13 +30,47 @@ struct kbox_guest_sigact {
     uint64_t mask;
 };
 
+enum kbox_guest_sigwrap_state {
+    KBOX_GUEST_SIGWRAP_INACTIVE = 0,
+    KBOX_GUEST_SIGWRAP_ACTIVE,
+};
+
+enum kbox_trap_gate_state {
+    KBOX_TRAP_GATE_UNOWNED = 0,
+    KBOX_TRAP_GATE_OWNED,
+    KBOX_TRAP_GATE_RECURSIVE,
+};
+
+enum kbox_trap_altstack_state {
+    KBOX_TRAP_ALTSTACK_NONE = 0,
+    KBOX_TRAP_ALTSTACK_INSTALLED,
+    KBOX_TRAP_ALTSTACK_ON_STACK,
+};
+
+enum kbox_trap_pending_self_state {
+    KBOX_TRAP_PENDING_SELF_IDLE = 0,
+    KBOX_TRAP_PENDING_SELF_QUEUED,
+};
+
+enum kbox_trap_sigmask_pending_state {
+    KBOX_TRAP_SIGMASK_APPLY_CLEAN = 0,
+    KBOX_TRAP_SIGMASK_APPLY_PENDING,
+};
+
 struct kbox_guest_sigwrap {
     int active;
+    enum kbox_guest_sigwrap_state state;
     struct kbox_guest_sigact guest;
 };
 
 struct kbox_syscall_trap_runtime;
 struct kbox_rewrite_runtime;
+
+enum kbox_state_slot_lifecycle {
+    KBOX_STATE_SLOT_FREE = 0,
+    KBOX_STATE_SLOT_IN_USE,
+    KBOX_STATE_SLOT_RELEASED,
+};
 
 struct kbox_state_slot {
     uint32_t magic;
@@ -47,11 +81,13 @@ struct kbox_state_slot {
     pid_t parent_pid;
     int parent_slot;
     unsigned refcount;
+    enum kbox_state_slot_lifecycle lifecycle;
 
     /* Dispatch gate / runtime binding (per process, currently COW-copied). */
     int trap_stranded_threads;
     int trap_dispatch_gate_owner;
     int trap_dispatch_gate_depth;
+    enum kbox_trap_gate_state trap_dispatch_gate_state;
     int trap_alt_stack_busy;
     int clone_vm_child;
     struct kbox_syscall_trap_runtime *active_trap_runtime;
@@ -62,6 +98,7 @@ struct kbox_state_slot {
     stack_t fallback_guest_altstack;
     int fallback_guest_altstack_valid;
     int fallback_guest_altstack_on_stack;
+    enum kbox_trap_altstack_state fallback_guest_altstack_state;
 
     /* Shared-LKL COW vfork/sync state (kept per process for isolation; the
      * true CLONE_VM path will not need the sync channel, but fallback does). */

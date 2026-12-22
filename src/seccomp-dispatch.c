@@ -587,6 +587,7 @@ static int emulate_trap_rt_sigaction(const struct kbox_syscall_request *req,
         }
         g_guest_sigwrap[sig].guest = newact;
         g_guest_sigwrap[sig].active = 1;
+        g_guest_sigwrap[sig].state = KBOX_GUEST_SIGWRAP_ACTIVE;
     } else {
         /* Unwrap: install the guest's new action directly on the host. */
         rr = guest_sig_host_rt_sigaction(sig, &newact, NULL);
@@ -595,6 +596,7 @@ static int emulate_trap_rt_sigaction(const struct kbox_syscall_request *req,
             return 1;
         }
         g_guest_sigwrap[sig].active = 0;
+        g_guest_sigwrap[sig].state = KBOX_GUEST_SIGWRAP_INACTIVE;
         memset(&g_guest_sigwrap[sig].guest, 0,
                sizeof(g_guest_sigwrap[sig].guest));
     }

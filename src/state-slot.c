@@ -35,6 +35,7 @@ int kbox_state_slot_init(void)
         state_slot_reset_fields(&g_state_slots[i]);
     }
     g_state_slots[0].in_use = 1;
+    g_state_slots[0].lifecycle = KBOX_STATE_SLOT_IN_USE;
     g_state_slots[0].refcount = 1;
     g_state_slots[0].owner_pid = 0;
     g_state_slots[0].generation = g_state_slot_next_generation++;
@@ -84,6 +85,7 @@ struct kbox_state_slot *kbox_state_slot_alloc(pid_t owner_pid)
             continue;
         state_slot_reset_fields(&g_state_slots[i]);
         g_state_slots[i].in_use = 1;
+        g_state_slots[i].lifecycle = KBOX_STATE_SLOT_IN_USE;
         g_state_slots[i].owner_pid = owner_pid;
         g_state_slots[i].generation = g_state_slot_next_generation++;
         g_state_slots[i].refcount = 1;
@@ -115,6 +117,7 @@ struct kbox_state_slot *kbox_state_slot_clone(
     child->magic = KBOX_STATE_SLOT_MAGIC;
     child->index = (int) (child - g_state_slots);
     child->in_use = 1;
+    child->lifecycle = KBOX_STATE_SLOT_IN_USE;
     child->owner_pid = child_pid;
     child->parent_pid = parent_pid;
     child->parent_slot = parent->index;
@@ -132,6 +135,7 @@ void kbox_state_slot_release(struct kbox_state_slot *slot)
         if (kbox_state_slots_current == slot)
             kbox_state_slot_set_current(&g_state_slots[0]);
         state_slot_reset_fields(slot);
+        slot->lifecycle = KBOX_STATE_SLOT_RELEASED;
         __atomic_store_n(&slot->in_use, 0, __ATOMIC_RELEASE);
     }
 }
