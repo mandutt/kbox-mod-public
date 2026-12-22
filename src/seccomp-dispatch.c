@@ -46,6 +46,8 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include "shared-journal.h"
+#include "dispatch-context.h"
 
 /* pidfd_getfd is used to obtain a supervisor copy of a tracee FD that shares
  * the same file description (needed for emulating dup on host-passthrough FDs).
@@ -869,29 +871,41 @@ static void shared_path_event_apply(struct kbox_supervisor_ctx *ctx,
 static pthread_mutex_t g_shared_path_journal_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_shared_path_journal_seq;
 
+static int shared_path_journal_next(void *opaque,
+                                   uint64_t *cursor,
+                                   struct kbox_shared_path_event *ev)
+{
+    (void) opaque;
+    return kbox_lkl_shared_path_journal_next(cursor, ev);
+}
+
+static void shared_path_journal_apply(void *opaque,
+                                      const struct kbox_shared_path_event *ev)
+{
+    shared_path_event_apply((struct kbox_supervisor_ctx *) opaque, ev);
+}
+
 static void shared_path_journal_sync(struct kbox_supervisor_ctx *ctx)
 {
-    struct kbox_shared_path_event ev;
-    uint64_t cursor;
+    static const struct kbox_shared_journal_ops ops = {
+        shared_path_journal_next,
+        shared_path_journal_apply,
+    };
+    int overflowed = 0;
     int rc;
 
     if (!ctx || !kbox_lkl_shared_active())
         return;
     pthread_mutex_lock(&g_shared_path_journal_mutex);
-    cursor = g_shared_path_journal_seq;
-    while ((rc = kbox_lkl_shared_path_journal_next(&cursor, &ev)) > 0) {
-        if (ev.origin_pid != (int32_t) getpid())
-            shared_path_event_apply(ctx, &ev);
-        g_shared_path_journal_seq = cursor;
-    }
-    if (rc < 0) {
+    rc = kbox_shared_journal_drain(&g_shared_path_journal_seq, (int32_t) getpid(),
+                                   &ops, ctx, &overflowed);
+    if (rc < 0 && overflowed) {
         static int overflow_warned;
         if (!overflow_warned) {
             overflow_warned = 1;
             fprintf(stderr,
                     "kbox: shared path journal overflow; fd paths may be stale\n");
         }
-        g_shared_path_journal_seq = cursor;
     }
     ctx->shared_path_journal_seq = g_shared_path_journal_seq;
     pthread_mutex_unlock(&g_shared_path_journal_mutex);
@@ -945,8 +959,7 @@ int kbox_dispatch_prepare_request_ctx(struct kbox_supervisor_ctx *ctx,
     if (ctx->fd_inject_ops && ctx->exec_mode != KBOX_EXEC_MODE_UNSELECTED)
         return 0;
     if (!ctx->fd_inject_ops) {
-        if (req->source == KBOX_SYSCALL_SOURCE_TRAP ||
-            req->source == KBOX_SYSCALL_SOURCE_REWRITE) {
+        if (kbox_dispatch_uses_local_inject(req->source)) {
             ctx->fd_inject_ops = &local_fd_inject_ops;
             ctx->fd_inject_mode = KBOX_FD_INJECT_LOCAL;
         } else {
@@ -954,14 +967,9 @@ int kbox_dispatch_prepare_request_ctx(struct kbox_supervisor_ctx *ctx,
             ctx->fd_inject_mode = KBOX_FD_INJECT_SECCOMP;
         }
     }
-    if (ctx->exec_mode == KBOX_EXEC_MODE_UNSELECTED) {
-        if (req->source == KBOX_SYSCALL_SOURCE_TRAP)
-            kbox_exec_mode_transition(ctx, KBOX_EXEC_MODE_TRAP_SERVICE);
-        else if (req->source == KBOX_SYSCALL_SOURCE_REWRITE)
-            kbox_exec_mode_transition(ctx, KBOX_EXEC_MODE_REWRITE);
-        else
-            kbox_exec_mode_transition(ctx, KBOX_EXEC_MODE_SECCOMP_SUPERVISOR);
-    }
+    if (ctx->exec_mode == KBOX_EXEC_MODE_UNSELECTED)
+        kbox_exec_mode_transition(ctx,
+                                  kbox_dispatch_exec_mode_for_source(req->source));
     return 0;
 }
 

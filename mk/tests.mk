@@ -30,7 +30,11 @@ TEST_SRCS += $(TEST_DIR)/test-rewrite.c \
              $(TEST_DIR)/test-loader-stack.c \
              $(TEST_DIR)/test-loader-transfer.c \
              $(TEST_DIR)/test-kboxd.c \
-             $(TEST_DIR)/test-kbox-agent.c
+             $(TEST_DIR)/test-kbox-agent.c \
+             $(TEST_DIR)/test-net-slot.c \
+             $(TEST_DIR)/test-mt-config.c \
+             $(TEST_DIR)/test-shared-journal.c \
+             $(TEST_DIR)/test-dispatch-context.c
 endif
 
 # Unit tests link only the pure-computation sources (no LKL)
@@ -60,7 +64,11 @@ TEST_SUPPORT_SRCS += $(SRC_DIR)/rewrite.c \
                      $(SRC_DIR)/loader-layout.c \
                      $(SRC_DIR)/loader-launch.c \
                      $(SRC_DIR)/loader-stack.c \
-                     $(SRC_DIR)/loader-transfer.c
+                     $(SRC_DIR)/loader-transfer.c \
+                     $(SRC_DIR)/net-slot.c \
+                     $(SRC_DIR)/mt-config.c \
+                     $(SRC_DIR)/shared-journal.c \
+                     $(SRC_DIR)/dispatch-context.c
 endif
 
 TEST_TARGET  = tests/unit/test-runner

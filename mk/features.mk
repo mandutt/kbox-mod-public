@@ -44,7 +44,11 @@ SRCS     = $(SRC_DIR)/main.c \
            $(SRC_DIR)/net-slirp.c \
            $(SRC_DIR)/web-telemetry.c \
            $(SRC_DIR)/web-events.c \
-           $(SRC_DIR)/web-server.c
+           $(SRC_DIR)/web-server.c \
+           $(SRC_DIR)/net-slot.c \
+           $(SRC_DIR)/mt-config.c \
+           $(SRC_DIR)/shared-journal.c \
+           $(SRC_DIR)/dispatch-context.c
 
 # SLIRP networking
 ifeq ($(CONFIG_HAS_SLIRP),y)

@@ -142,6 +142,10 @@ extern void test_loader_transfer_init(void);
 extern void test_rewrite_init(void);
 extern void test_kboxd_init(void);
 extern void test_kbox_agent_init(void);
+extern void test_net_slot_init(void);
+extern void test_mt_config_init(void);
+extern void test_shared_journal_init(void);
+extern void test_dispatch_context_init(void);
 #endif
 
 int main(int argc, char *argv[])
@@ -180,6 +184,10 @@ int main(int argc, char *argv[])
     test_rewrite_init();
     test_kboxd_init();
     test_kbox_agent_init();
+    test_net_slot_init();
+    test_mt_config_init();
+    test_shared_journal_init();
+    test_dispatch_context_init();
 #endif
 
     /* Run all tests */

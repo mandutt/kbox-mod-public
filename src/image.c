@@ -8,6 +8,7 @@
  */
 
 #include "vproc.h"
+#include "net-slot.h"
 #include <errno.h>
 #include <dirent.h>
 #include <poll.h>
@@ -1434,63 +1435,22 @@ static int kbox_read_full(int fd, void *buf, size_t len)
  * blocks reading the read end and halts the kernel only after the last
  * guest (including SIGKILLed ones) has closed it.
  */
-enum kbox_net_slot_lifecycle {
-    KBOX_NET_SLOT_FREE = 0,
-    KBOX_NET_SLOT_RESERVED,
-    KBOX_NET_SLOT_ATTACHED,
-    KBOX_NET_SLOT_RECOVERING,
-};
-
-struct kbox_net_slot_state {
-    volatile int lock;
-    volatile unsigned int used;
-    volatile unsigned char state[32];
-    void *host_task[32];
-};
 static struct kbox_net_slot_state *g_net_slot_state;
 
 static inline void kbox_net_slot_set_state(int slot,
                                            enum kbox_net_slot_lifecycle st)
 {
-    if (g_net_slot_state && slot > 0 && slot < 32)
-        __atomic_store_n(&g_net_slot_state->state[slot], (unsigned char) st,
-                         __ATOMIC_RELEASE);
+    kbox_net_slot_pool_set_state(g_net_slot_state, slot, st);
 }
 
 static int kbox_net_slot_alloc(void)
 {
-    int pool, slot = -1;
-
-    if (!g_net_slot_state)
-        return -1;
-    pool = kbox_net_pool_count();
-    if (pool > 31)
-        pool = 31;
-    while (__atomic_exchange_n(&g_net_slot_state->lock, 1, __ATOMIC_ACQUIRE))
-        ;
-    for (int s = 1; s < pool; s++) {
-        if (!(g_net_slot_state->used & (1u << s))) {
-            g_net_slot_state->used |= (1u << s);
-            __atomic_store_n(&g_net_slot_state->state[s],
-                             KBOX_NET_SLOT_RESERVED, __ATOMIC_RELEASE);
-            slot = s;
-            break;
-        }
-    }
-    __atomic_store_n(&g_net_slot_state->lock, 0, __ATOMIC_RELEASE);
-    return slot;
+    return kbox_net_slot_pool_alloc(g_net_slot_state, kbox_net_pool_count());
 }
 
 static void kbox_net_slot_release(int slot)
 {
-    if (!g_net_slot_state || slot < 1 || slot >= 32)
-        return;
-    while (__atomic_exchange_n(&g_net_slot_state->lock, 1, __ATOMIC_ACQUIRE))
-        ;
-    g_net_slot_state->used &= ~(1u << slot);
-    __atomic_store_n(&g_net_slot_state->state[slot],
-                     KBOX_NET_SLOT_FREE, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_net_slot_state->lock, 0, __ATOMIC_RELEASE);
+    kbox_net_slot_pool_release(g_net_slot_state, slot);
 }
 
 enum kbox_keeper_phase {

@@ -10,6 +10,7 @@
  */
 
 #include "vproc.h"
+#include "mt-config.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1440,21 +1441,8 @@ struct kbox_mt_worker {
 
 static int mt_env_workers(int lkl_cpus)
 {
-    const char *v = getenv("KBOX_SUPERVISOR_WORKERS");
-    int n;
-
-    if (!v || !*v)
-        return 1;
-    if (strcmp(v, "auto") == 0) {
-        n = lkl_cpus > 0 ? lkl_cpus : 2;
-    } else {
-        n = atoi(v);
-    }
-    if (n < 1)
-        n = 1;
-    if (n > 16)
-        n = 16;
-    return n;
+    return kbox_mt_workers_from_env(getenv("KBOX_SUPERVISOR_WORKERS"),
+                                    lkl_cpus);
 }
 
 static void mt_queue_push(struct kbox_mt_state *mt,
