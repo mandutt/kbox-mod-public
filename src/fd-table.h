@@ -158,6 +158,7 @@ struct kbox_proc_fd_tables {
     int next_prune;
     pid_t cache_pid[8];
     struct kbox_fd_table *cache_table[8];
+    int cache_pidfd[8];
     int cache_next;
 #define KBOX_PROC_FD_HASH 256
     pid_t hash_tgid[KBOX_PROC_FD_HASH];

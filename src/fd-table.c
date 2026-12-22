@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1869,13 +1870,48 @@ static int proc_pid_alive(pid_t tgid)
     return state != 'Z' && state != 'X' && state != 'x';
 }
 
+static void proc_cache_clear_slot(struct kbox_proc_fd_tables *r, int i)
+{
+    if (r->cache_pidfd[i] >= 0) {
+        close(r->cache_pidfd[i]);
+        r->cache_pidfd[i] = -1;
+    }
+    r->cache_table[i] = NULL;
+    r->cache_pid[i] = 0;
+}
+
+static int proc_pidfd_open(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    if (pid <= 0)
+        return -1;
+    int fd = (int) syscall(SYS_pidfd_open, pid, 0);
+    if (fd >= 0)
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+#else
+    (void) pid;
+    return -1;
+#endif
+}
+
+static int proc_pidfd_alive(int pfd)
+{
+#ifdef SYS_pidfd_send_signal
+    if (syscall(SYS_pidfd_send_signal, pfd, 0, NULL, 0) == 0)
+        return 1;
+    return errno == EPERM ? 1 : 0;
+#else
+    (void) pfd;
+    return 0;
+#endif
+}
+
 static void proc_cache_drop(struct kbox_proc_fd_tables *r, const struct kbox_fd_table *t)
 {
     for (int i = 0; i < 8; i++) {
-        if (r->cache_table[i] == t) {
-            r->cache_table[i] = NULL;
-            r->cache_pid[i] = 0;
-        }
+        if (r->cache_table[i] == t)
+            proc_cache_clear_slot(r, i);
     }
 }
 
@@ -1883,13 +1919,15 @@ static void proc_cache_put(struct kbox_proc_fd_tables *r, pid_t pid,
                            struct kbox_fd_table *t)
 {
     for (int i = 0; i < 8; i++) {
-        if (r->cache_pid[i] == pid) {
-            r->cache_table[i] = NULL;
-            r->cache_pid[i] = 0;
-        }
+        if (r->cache_pid[i] == pid)
+            proc_cache_clear_slot(r, i);
     }
+    proc_cache_clear_slot(r, r->cache_next);
     r->cache_pid[r->cache_next] = pid;
     r->cache_table[r->cache_next] = t;
+    r->cache_pidfd[r->cache_next] =
+        (t && t->is_root) ? -1
+                          : proc_pidfd_open(t && t->tgid > 0 ? t->tgid : pid);
     r->cache_next = (r->cache_next + 1) % 8;
 }
 
@@ -2016,6 +2054,8 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
     if (!r)
         return -1;
     memset(r, 0, sizeof(*r));
+    for (int i = 0; i < 8; i++)
+        r->cache_pidfd[i] = -1;
     if (proc_grow(r, KBOX_PROC_FD_INIT_CAP) < 0) {
         fprintf(stderr, "kbox: proc fd table registry allocation failed\n");
         return -1;
@@ -2028,9 +2068,7 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
         r->slots[0].tgid = root_real;
         r->slots[0].table = root_table;
         r->count = 1;
-        r->cache_pid[0] = root_real;
-        r->cache_table[0] = root_table;
-        r->cache_next = 1;
+        proc_cache_put(r, root_real, root_table);
     }
     return 0;
 }
@@ -2055,6 +2093,12 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     }
     for (int i = 0; i < 8; i++) {
         if (r->cache_table[i] && r->cache_pid[i] == pid) {
+            if (!r->cache_table[i]->is_root &&
+                (r->cache_pidfd[i] < 0 ||
+                 !proc_pidfd_alive(r->cache_pidfd[i]))) {
+                proc_cache_clear_slot(r, i);
+                continue;
+            }
             if (r->cache_table[i]->current_owner != r->cache_table[i]->tgid)
                 r->cache_table[i]->current_owner = r->cache_table[i]->tgid;
             return r->cache_table[i];
@@ -2421,6 +2465,6 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
     r->cap = 0;
     r->count = 0;
     r->initialized = 0;
-    memset(r->cache_pid, 0, sizeof(r->cache_pid));
-    memset(r->cache_table, 0, sizeof(r->cache_table));
+    for (int i = 0; i < 8; i++)
+        proc_cache_clear_slot(r, i);
 }
