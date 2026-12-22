@@ -92,9 +92,7 @@ struct kbox_state_slot {
     int trap_stranded_threads;
     int trap_dispatch_gate_owner;
     int trap_dispatch_gate_depth;
-    enum kbox_trap_gate_state trap_dispatch_gate_state;
     int trap_alt_stack_busy;
-    enum kbox_trap_host_altstack_state trap_alt_stack_state;
     int clone_vm_child;
     struct kbox_syscall_trap_runtime *active_trap_runtime;
     struct kbox_rewrite_runtime *active_rewrite_runtime;
@@ -148,6 +146,22 @@ struct kbox_state_slot *kbox_state_slot_clone(
     const struct kbox_state_slot *parent, pid_t child_pid);
 void kbox_state_slot_release(struct kbox_state_slot *slot);
 unsigned kbox_state_slot_live_count(void);
+
+static inline enum kbox_trap_gate_state
+kbox_trap_dispatch_gate_state_of(const struct kbox_state_slot *slot)
+{
+    if (!slot || slot->trap_dispatch_gate_owner == 0)
+        return KBOX_TRAP_GATE_UNOWNED;
+    return slot->trap_dispatch_gate_depth > 1 ? KBOX_TRAP_GATE_RECURSIVE
+                                              : KBOX_TRAP_GATE_OWNED;
+}
+
+static inline enum kbox_trap_host_altstack_state
+kbox_trap_host_altstack_state_of(const struct kbox_state_slot *slot)
+{
+    return (slot && slot->trap_alt_stack_busy) ? KBOX_TRAP_HOST_ALTSTACK_BUSY
+                                              : KBOX_TRAP_HOST_ALTSTACK_FREE;
+}
 
 static inline struct kbox_state_slot *kbox_state_slot_get(void)
 {

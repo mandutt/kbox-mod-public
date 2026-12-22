@@ -227,21 +227,23 @@ enum kbox_agent_batch_state {
     KBOX_AGENT_BATCH_DONE,
 };
 
+enum kbox_agent_eof_flags {
+    KBOX_AGENT_EOF_OUT = 1,
+    KBOX_AGENT_EOF_ERR = 2,
+    KBOX_AGENT_EOF_BOTH = 3,
+};
+
 typedef struct {
     char *id;
     pid_t pid;
-    int reaped;
     int status;
     int stdin_fd;
     unsigned char *stdin_data;
     size_t stdin_len, stdin_off;
-    int stdin_enabled;
     int out_fd, err_fd;
-    int out_eof, err_eof;
+    enum kbox_agent_eof_flags eof_mask;
     int deadline_set;
     uint64_t deadline_ms;
-    int term_sent;
-    int kill_set;
     uint64_t kill_ms;
     int timed_out;
     int cancelled;
@@ -257,6 +259,13 @@ static inline void agent_job_transition(job_t *job,
 {
     if (job)
         job->state = next;
+}
+
+static inline int agent_job_reaped(const job_t *job)
+{
+    return job && (job->state == KBOX_AGENT_JOB_REAPED ||
+                   job->state == KBOX_AGENT_JOB_DRAINING ||
+                   job->state == KBOX_AGENT_JOB_FINISHED);
 }
 
 #define MAX_BATCHES 16
@@ -418,7 +427,7 @@ static size_t collect_job_pids(job_t *job, pid_t **out) {
     pid_t *pids = malloc((n + 2) * sizeof(pid_t));
     size_t np = 0;
     if (!pids) { free(ents); *out = NULL; return 0; }
-    if (!job->reaped && job->pid > 1) pids[np++] = job->pid;
+    if (!agent_job_reaped(job) && job->pid > 1) pids[np++] = job->pid;
     for (size_t i = 0; i < n; i++) {
         if (ents[i].match) {
             int dup = 0;
@@ -461,11 +470,9 @@ static void signal_job(job_t *job, int sig) {
 static void begin_kill(job_t *job, int timed_out, int cancelled) {
     if (timed_out) job->timed_out = 1;
     if (cancelled) job->cancelled = 1;
-    if (!job->term_sent) {
-        job->term_sent = 1;
+    if (job->state < KBOX_AGENT_JOB_TERMINATING) {
         agent_job_transition(job, KBOX_AGENT_JOB_TERMINATING);
         signal_job(job, SIGTERM);
-        job->kill_set = 1;
         job->kill_ms = now_ms() + 500;
     }
 }
@@ -508,7 +515,6 @@ static void reap_all(void) {
         job_t *job = find_job_pid(p);
         if (job) {
             job->status = st;
-            job->reaped = 1;
             agent_job_transition(job, KBOX_AGENT_JOB_REAPED);
         }
     }
@@ -519,20 +525,20 @@ static void check_jobs(void) {
     for (int i = 0; i < MAX_JOBS; i++) {
         job_t *job = &g_jobs[i];
         if (job->state == KBOX_AGENT_JOB_FREE) continue;
-        if (job->deadline_set && !job->term_sent && now >= job->deadline_ms)
+        if (job->deadline_set && job->state < KBOX_AGENT_JOB_TERMINATING &&
+            now >= job->deadline_ms)
             begin_kill(job, 1, 0);
-        if (job->kill_set && now >= job->kill_ms) {
+        if (job->state == KBOX_AGENT_JOB_TERMINATING && now >= job->kill_ms) {
             agent_job_transition(job, KBOX_AGENT_JOB_KILLING);
             signal_job(job, SIGKILL);
-            job->kill_set = 0;
         }
-        if (job->reaped) {
+        if (agent_job_reaped(job)) {
             if (!job->exit_seen) {
                 job->exit_seen = 1;
                 job->exit_seen_ms = now;
                 close_fd(&job->stdin_fd);
             }
-            if (job->out_eof && job->err_eof) {
+            if (job->eof_mask == KBOX_AGENT_EOF_BOTH) {
                 finish_job(job);
                 continue;
             }
@@ -746,7 +752,6 @@ static void handle_exec(rd_t *r) {
         stdin_data = NULL;
         job->stdin_len = stdin_len;
         job->stdin_off = 0;
-        job->stdin_enabled = 1;
         if (stdin_len == 0) {
             close(in_r[1]);
         } else {
@@ -984,7 +989,8 @@ static void dispatch_frame(int type, const unsigned char *payload, size_t len) {
 
 static int read_job_pipe(job_t *job, int which) {
     int *fdp = (which == 1) ? &job->out_fd : &job->err_fd;
-    int *eofp = (which == 1) ? &job->out_eof : &job->err_eof;
+    enum kbox_agent_eof_flags eof_bit =
+        (which == 1) ? KBOX_AGENT_EOF_OUT : KBOX_AGENT_EOF_ERR;
     if (*fdp < 0) return 0;
     unsigned char buf[CHUNK];
     ssize_t n = read(*fdp, buf, sizeof(buf));
@@ -998,7 +1004,7 @@ static int read_job_pipe(job_t *job, int which) {
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
-    *eofp = 1;
+    job->eof_mask |= eof_bit;
     close(*fdp);
     *fdp = -1;
     return 0;

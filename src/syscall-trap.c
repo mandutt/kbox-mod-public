@@ -107,9 +107,7 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define kt_trap_stranded_threads (kbox_state_slot_get()->trap_stranded_threads)
 #define kt_trap_dispatch_gate_owner (kbox_state_slot_get()->trap_dispatch_gate_owner)
 #define kt_trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
-#define kt_trap_dispatch_gate_state (kbox_state_slot_get()->trap_dispatch_gate_state)
 #define kt_trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
-#define kt_trap_alt_stack_state (kbox_state_slot_get()->trap_alt_stack_state)
 #define g_fallback_guest_altstack (kbox_state_slot_get()->fallback_guest_altstack)
 #define g_fallback_guest_altstack_valid (kbox_state_slot_get()->fallback_guest_altstack_valid)
 #define g_fallback_guest_altstack_on_stack (kbox_state_slot_get()->fallback_guest_altstack_on_stack)
@@ -251,10 +249,8 @@ void kbox_syscall_trap_child_reset(void)
 
     __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
-    kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     __atomic_store_n(&kt_trap_stranded_threads, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
-    kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
 
     if (!cur || !rt) {
         for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
@@ -318,14 +314,12 @@ void kbox_trap_dispatch_gate_enter(void)
                                         0, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&kt_trap_dispatch_gate_depth, 1, __ATOMIC_RELEASE);
-            kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_OWNED;
             return;
         }
         if (__atomic_load_n(&kt_trap_dispatch_gate_owner, __ATOMIC_ACQUIRE) ==
             tid) {
             __atomic_fetch_add(&kt_trap_dispatch_gate_depth, 1,
                                __ATOMIC_ACQ_REL);
-            kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_RECURSIVE;
             return;
         }
         spin++;
@@ -358,12 +352,10 @@ void kbox_trap_dispatch_gate_leave(void)
         return;
     if (__atomic_fetch_sub(&kt_trap_dispatch_gate_depth, 1,
                            __ATOMIC_ACQ_REL) > 1) {
-        kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_RECURSIVE;
         return;
     }
     __atomic_store_n(&kt_trap_dispatch_gate_depth, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_dispatch_gate_owner, 0, __ATOMIC_RELEASE);
-    kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     (void) trap_raw_futex(&kt_trap_dispatch_gate_owner, KBOX_FUTEX_WAKE_PRIVATE,
                           0x7fffffff);
 }
@@ -4039,9 +4031,7 @@ static int clone_vm_child_main(void *arg)
     slot->trap_stranded_threads = 0;
     slot->trap_dispatch_gate_owner = 0;
     slot->trap_dispatch_gate_depth = 0;
-    slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     slot->trap_alt_stack_busy = 0;
-    slot->trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
     slot->vfork_parent_active = 0;
     slot->vfork_state = KBOX_VFORK_IDLE;
     slot->vfork_parent_mem_fd = -1;
@@ -4232,9 +4222,7 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack,
     child_slot->trap_stranded_threads = 0;
     child_slot->trap_dispatch_gate_owner = 0;
     child_slot->trap_dispatch_gate_depth = 0;
-    child_slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     child_slot->trap_alt_stack_busy = 0;
-    child_slot->trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
     child_slot->vfork_parent_active = 0;
     child_slot->vfork_state = KBOX_VFORK_IDLE;
 
@@ -5017,11 +5005,9 @@ trap_sigsys_handler(int signo, siginfo_t *info, void *ucontext_ptr)
             while (__atomic_exchange_n(&kt_trap_alt_stack_busy, 1,
                                        __ATOMIC_ACQUIRE))
                 __asm__ volatile("pause");
-            kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_BUSY;
             kbox_trap_call_on_alt_stack(top, trap_sigsys_body, signo,
                                         info, ucontext_ptr);
             __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
-            kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
             return;
         }
     }
