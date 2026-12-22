@@ -80,15 +80,14 @@
   - RSS 압박 테스트: 256M guest에서 480MB 파일 쓰기/동기화 전부 성공, `Cached` ~236MB plateau, OOM 없음(자동 vmscan 회수 확인)
   - proot sandbox suite **182/0/0**, proot sandbox soak NRUN=200/NKILL=100 RESULT PASS(z115 포함), 이전 proot sandbox mixed soak NRUN=500/NKILL=300, 장기 soak NRUN=200/NKILL=1000 RESULT PASS
   - 잔여 RSS 증가는 750~1000요청 부근 plateau로 확인(누수 아님, `kbox_phase1_rss_drift_plateau_20261220.md`)
-- LKL 패치 아카이브: `kbox-review/kbox-lkl-shared-concurrency-z99.patch`
-- 상세 설계/검증 문서: `kbox-review/`의 z97~z115 보고서, `DESIGN_auto-ptrace-fork-events_20261220.md`, `DESIGN_true-clone-vm_20261220.md`, `DESIGN_true-clone-vm_p0_inventory_20261220.md`, `DESIGN_true-clone-vm_p3_supervisor_handoff_20261220.md`, `DESIGN_guest-netns-ioctl-guard_20261220.md`, `kbox_phase1_rss_drift_plateau_20261220.md` 및 `HANDOFF_20261219_shared_lkl_concurrency.md` (z96 이하 historical)
+- LKL 패치 아카이브와 상세 설계/검증 문서는 배포 워크스페이스에 별도 보관합니다.
 
 ## 빌드/사용
 
 원본과 동일하게 `Makefile`을 사용하되, shared-LKL/keeper-fork 및 proot sandbox 배포는 LKL shared library(`liblkl.so`)가 필요합니다.
 
 - 일반 빌드 옵션과 syscall mode 설명은 [`README.upstream.md`](README.upstream.md) 참고
-- proot sandbox 배포/실행 예: `tools/kboxd/` 및 `kbox-review/`의 proot sandbox 운용 보고서 참고
+- proot sandbox 배포/실행 예: `tools/kboxd/` 참고
 - 주요 환경 변수:
   - `KBOX_SHARED_LKL=1`
   - `KBOX_SHARED_KEEPER_SERVER=1`
@@ -105,9 +104,9 @@
 - guest `SA_ONSTACK` 신호 핸들러는 z106/z107 trampoline/restorer 가상화로 guest altstack에서 실행됨. 비동기 신호와 dispatch 중 동기 self-signal(trap: block+`rt_sigreturn` defer, rewrite: `fs_leave` deferred 전달 + shadow sigmask) 모두 guest stack/FS에서 guest handler가 실행됨(z108 depth-8 동일/교대 signal 중첩 검증, x86_64 trampoline)
 - 외부 SIGKILL fork-window FD 상속은 default auto ptrace + pending-parent early child stop fallback으로 보강됨(z110). 단, 상위 tracer/권한 문제로 `PTRACE_SEIZE`가 불가능해 legacy fork-watch로 fallback된 환경에서는 종전 타이밍 한계가 남음
 - proot sandbox/proot 플랫폼 경계(호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, PTRACE_SEIZE 불가)
-- WSL full 이미지/suite는 proot sandbox acceptance와 별도이며 최신 195케이스와 동기화되지 않을 수 있음. WSL `check-unit`은 305/305, WSL full 실행에서는 `peercred-scm-test`(WSL2 6.18 host kernel 차이, proot sandbox 6.8 PASS)와 외부 네트워크 의존 `net-wget-external` flake가 남음. proot sandbox suite **195/0/0**이 acceptance 기준
+- WSL full 이미지/suite는 proot sandbox acceptance와 별도이며 최신 198케이스와 동기화되지 않을 수 있음. WSL `check-unit`은 305/305, WSL full 실행에서는 `peercred-scm-test`(WSL2 6.18 host kernel 차이, proot sandbox 6.8 PASS)와 외부 네트워크 의존 `net-wget-external` flake가 남음. proot sandbox suite **198/0/0**이 acceptance 기준
 - 커널 5.19 미만은 `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`가 없어 `NEW_LISTENER`로 fallback되며, 그 환경에서는 supervisor self-signal/`raise` EINTR 한계가 남음 (proot sandbox 6.12/WSL 6.18은 flag 지원)
-- LKL SMP는 upstream 6.18 `arch/lkl`에서 미지원(`config LKL depends on !SMP`; SMP spinlock/percpu/IPI/RCU 훅 없음). 2017년 4.x 프로토타입은 미병합이며 IPI/`lkl_cpu_get()` 데드락 등 미해결. 강제 `CONFIG_SMP=y` 빌드는 `asm/spinlock_types.h` 부재로 prepare0에서 실패함(재검토 보고서 `kbox-review/kbox_phase1_lkl_smp_reassessment_20261220.md`). SMP 포팅은 arch/lkl 전면 작업으로 별도 프로젝트급이며, 현재는 단일 CPU LKL + blocking 시 CPU 토큰 양보로 운용
+- LKL SMP는 upstream 6.18 `arch/lkl`에서 미지원(`config LKL depends on !SMP`; SMP spinlock/percpu/IPI/RCU 훅 없음). 2017년 4.x 프로토타입은 미병합이며 IPI/`lkl_cpu_get()` 데드락 등 미해결. 강제 `CONFIG_SMP=y` 빌드는 `asm/spinlock_types.h` 부재로 prepare0에서 실패함(재검토 보고서는 배포 워크스페이스에 별도 보관). SMP 포팅은 arch/lkl 전면 작업으로 별도 프로젝트급이며, 현재는 단일 CPU LKL + blocking 시 CPU 토큰 양보로 운용
 - vPID table 상한은 4096이며 proot sandbox cgroup `pids.max=4096`과 동일한 범위 (초과 시 vpid 할당 실패)
 
 ## 라이선스

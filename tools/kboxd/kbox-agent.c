@@ -53,6 +53,8 @@ enum {
 #define MAX_FRAME (64u * 1024u * 1024u)
 #define PROTO_IN_FD 20000
 #define PROTO_OUT_FD 20001
+#define SIGCHLD_IN_FD 20002
+#define SIGCHLD_OUT_FD 20003
 #define MAX_JOBS 128
 #define STDIN_NONE 0xffffffffu
 #define JOB_MARKER "KBOX_AGENT_JOB"
@@ -66,10 +68,26 @@ typedef struct {
 static int g_stop = 0;
 static int g_proto_in = 0;
 static int g_proto_out = 1;
+static int g_devnull_fd = -1;
+static volatile sig_atomic_t g_sigchld_fd = -1;
 
 static void on_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+/* Wake the main poll() immediately when a job child exits.  Without this,
+ * silent jobs (/bin/true, sleep N) are only noticed at the 20ms poll timeout,
+ * which adds ~0-20ms to every kboxctl exec round trip. */
+static void on_sigchld(int sig) {
+    (void)sig;
+    int saved = errno;
+    if (g_sigchld_fd >= 0) {
+        char c = 'x';
+        ssize_t r = write((int)g_sigchld_fd, &c, 1);
+        (void)r;
+    }
+    errno = saved;
 }
 
 static uint64_t now_ms(void) {
@@ -127,6 +145,13 @@ static void send_frame(int type, const unsigned char *payload, size_t len) {
     hdr[2] = (unsigned char)(len >> 8);
     hdr[3] = (unsigned char)len;
     hdr[4] = (unsigned char)type;
+    if (len <= 256) {
+        unsigned char tmp[5 + 256];
+        memcpy(tmp, hdr, 5);
+        if (len) memcpy(tmp + 5, payload, len);
+        write_all(g_proto_out, tmp, 5 + len);
+        return;
+    }
     write_all(g_proto_out, hdr, 5);
     if (len) write_all(g_proto_out, payload, len);
 }
@@ -553,6 +578,12 @@ static void free_env(char **envp) {
     free(envp);
 }
 
+/* Create a close-on-exec pipe in one syscall.  The previous pipe()+fcntl()
+ * pair cost two extra guest syscalls per pipe on every job. */
+static int pipe_cloexec(int p[2]) {
+    return pipe2(p, O_CLOEXEC);
+}
+
 static void handle_exec(rd_t *r) {
     char *id = NULL, *cwd = NULL;
     uint32_t timeout_ms = 0, stdin_len = 0, argc = 0, envc = 0;
@@ -612,9 +643,9 @@ static void handle_exec(rd_t *r) {
     job->stdin_fd = job->out_fd = job->err_fd = -1;
 
     int in_r[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
-    if (has_stdin && pipe(in_r) < 0) { send_error(id, "pipe"); goto abort_job; }
-    if (pipe(out_p) < 0) { send_error(id, "pipe"); goto abort_job; }
-    if (pipe(err_p) < 0) { send_error(id, "pipe"); goto abort_job; }
+    if (has_stdin && pipe_cloexec(in_r) < 0) { send_error(id, "pipe"); goto abort_job; }
+    if (pipe_cloexec(out_p) < 0) { send_error(id, "pipe"); goto abort_job; }
+    if (pipe_cloexec(err_p) < 0) { send_error(id, "pipe"); goto abort_job; }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -624,13 +655,19 @@ static void handle_exec(rd_t *r) {
     if (pid == 0) {
         /* child */
         if (has_stdin) dup2(in_r[0], 0);
+        else if (g_devnull_fd >= 0) dup2(g_devnull_fd, 0);
         else {
             int dn = open("/dev/null", O_RDONLY);
-            if (dn >= 0) dup2(dn, 0);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                if (dn > 2) close(dn);
+            }
         }
         dup2(out_p[1], 1);
         dup2(err_p[1], 2);
-        for (int fd = 3; fd < 1024; fd++) close(fd);
+        /* All agent-owned descriptors (protocol/flags, self-pipe, other jobs'
+         * pipes, stdio) are FD_CLOEXEC; dup2 cleared it for 0/1/2.  No
+         * 1000-iteration close loop is needed. */
         if (chdir(cwd) != 0) {
             dprintf(2, "kbox-agent: chdir %s: %s\n", cwd, strerror(errno));
             _exit(127);
@@ -640,14 +677,26 @@ static void handle_exec(rd_t *r) {
         _exit(127);
     }
     /* parent */
+    /* Tell the client the job started before doing pipe cleanup/bookkeeping:
+     * the STARTED frame then travels to kboxd/kboxctl concurrently with the
+     * remaining agent-side setup.  The job is already in the agent table and
+     * pid is known; SIGCHLD cannot be processed until this function returns. */
+    {
+        buf_t sb = {0};
+        bput_str(&sb, id);
+        bput_u32(&sb, (uint32_t)pid);
+        send_frame(MSG_STARTED, sb.p, sb.len);
+        free_buf(&sb);
+    }
     if (has_stdin) close(in_r[0]);
     close(out_p[1]);
     close(err_p[1]);
     job->pid = pid;
     job->out_fd = out_p[0];
     job->err_fd = err_p[0];
-    fcntl(job->out_fd, F_SETFL, fcntl(job->out_fd, F_GETFL) | O_NONBLOCK);
-    fcntl(job->err_fd, F_SETFL, fcntl(job->err_fd, F_GETFL) | O_NONBLOCK);
+    /* read_job_pipe() is only called after poll() reports POLLIN/HUP on these
+     * read ends, so a nonblocking fcntl is unnecessary (and cost four guest
+     * fcntl syscalls per job). */
     if (timeout_ms > 0) {
         job->deadline_set = 1;
         job->deadline_ms = now_ms() + timeout_ms;
@@ -665,11 +714,6 @@ static void handle_exec(rd_t *r) {
             fcntl(job->stdin_fd, F_SETFL, fcntl(job->stdin_fd, F_GETFL) | O_NONBLOCK);
         }
     }
-    buf_t b = {0};
-    bput_str(&b, id);
-    bput_u32(&b, (uint32_t)pid);
-    send_frame(MSG_STARTED, b.p, b.len);
-    free_buf(&b);
     goto done;
 
 abort_job:
@@ -937,6 +981,38 @@ int main(void) {
         fcntl(PROTO_OUT_FD, F_SETFD, FD_CLOEXEC);
     }
     fcntl(g_proto_in, F_SETFL, fcntl(g_proto_in, F_GETFL) | O_NONBLOCK);
+    g_devnull_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+    /* Self-pipe for SIGCHLD: job exit must interrupt poll() immediately. */
+    {
+        int sp[2];
+        if (pipe(sp) == 0) {
+            int rfd = sp[0], wfd = sp[1];
+            if (rfd != SIGCHLD_IN_FD) {
+                if (dup2(rfd, SIGCHLD_IN_FD) >= 0) close(rfd);
+                rfd = SIGCHLD_IN_FD;
+            }
+            if (wfd != SIGCHLD_OUT_FD) {
+                if (dup2(wfd, SIGCHLD_OUT_FD) >= 0) close(wfd);
+                wfd = SIGCHLD_OUT_FD;
+            }
+            if (rfd == SIGCHLD_IN_FD && wfd == SIGCHLD_OUT_FD) {
+                fcntl(SIGCHLD_IN_FD, F_SETFD, FD_CLOEXEC);
+                fcntl(SIGCHLD_OUT_FD, F_SETFD, FD_CLOEXEC);
+                fcntl(SIGCHLD_IN_FD, F_SETFL,
+                      fcntl(SIGCHLD_IN_FD, F_GETFL) | O_NONBLOCK);
+                fcntl(SIGCHLD_OUT_FD, F_SETFL,
+                      fcntl(SIGCHLD_OUT_FD, F_GETFL) | O_NONBLOCK);
+                g_sigchld_fd = SIGCHLD_OUT_FD;
+            }
+        }
+        struct sigaction csa;
+        memset(&csa, 0, sizeof(csa));
+        csa.sa_handler = on_sigchld;
+        sigemptyset(&csa.sa_mask);
+        csa.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+        sigaction(SIGCHLD, &csa, NULL);
+    }
 
     struct utsname un;
     const char *rel = "unknown";
@@ -952,12 +1028,9 @@ int main(void) {
     unsigned char *inbuf = NULL;
     size_t inlen = 0, incap = 0;
     while (!g_stop) {
-        reap_all();
-        check_jobs();
-
-        struct pollfd pfds[1 + MAX_JOBS * 3];
-        int map_job[1 + MAX_JOBS * 3];
-        int map_kind[1 + MAX_JOBS * 3];
+        struct pollfd pfds[2 + MAX_JOBS * 3];
+        int map_job[2 + MAX_JOBS * 3];
+        int map_kind[2 + MAX_JOBS * 3];
         nfds_t nf = 0;
         pfds[nf].fd = g_proto_in;
         pfds[nf].events = POLLIN;
@@ -965,9 +1038,11 @@ int main(void) {
         map_job[nf] = -1;
         map_kind[nf] = 0;
         nf++;
+        int any_job = 0;
         for (int i = 0; i < MAX_JOBS; i++) {
             job_t *job = &g_jobs[i];
             if (!job->used) continue;
+            any_job = 1;
             if (job->out_fd >= 0) {
                 pfds[nf].fd = job->out_fd; pfds[nf].events = POLLIN; pfds[nf].revents = 0;
                 map_job[nf] = i; map_kind[nf] = 1; nf++;
@@ -980,6 +1055,10 @@ int main(void) {
                 pfds[nf].fd = job->stdin_fd; pfds[nf].events = POLLOUT; pfds[nf].revents = 0;
                 map_job[nf] = i; map_kind[nf] = 3; nf++;
             }
+        }
+        if (g_sigchld_fd >= 0 && any_job) {
+            pfds[nf].fd = SIGCHLD_IN_FD; pfds[nf].events = POLLIN; pfds[nf].revents = 0;
+            map_job[nf] = -1; map_kind[nf] = 4; nf++;
         }
         int pr = poll(pfds, nf, 20);
         if (pr < 0 && errno != EINTR) break;
@@ -1006,6 +1085,11 @@ int main(void) {
                 }
             }
             for (nfds_t k = 1; k < nf; k++) {
+                if (map_kind[k] == 4) {
+                    char drain[64];
+                    while (read(SIGCHLD_IN_FD, drain, sizeof(drain)) > 0) {}
+                    continue;
+                }
                 if (!(pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLOUT)))
                     continue;
                 int ji = map_job[k];

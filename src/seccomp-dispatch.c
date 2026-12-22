@@ -9941,38 +9941,46 @@ static struct kbox_dispatch forward_poll_mixed(
 
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (;;) {
-            long ready = 0;
+            int wait_ms = 0;
 
+            if (timeout_ms != 0) {
+                wait_ms = (nh > 0) ? 1 : 10;
+                if (timeout_ms > 0) {
+                    clock_gettime(CLOCK_MONOTONIC, &tn);
+                    long elapsed = (tn.tv_sec - t0.tv_sec) * 1000 +
+                                   (tn.tv_nsec - t0.tv_nsec) / 1000000;
+                    long rem = timeout_ms - elapsed;
+                    if (rem <= 0) {
+                        result = 0;
+                        break;
+                    }
+                    if (rem < wait_ms)
+                        wait_ms = (int) rem;
+                }
+            }
+            /* When host fds are present, block on them (short slice) instead
+             * of blocking in LKL ppoll.  Otherwise a host fd becoming ready
+             * (agent protocol frame, shadow socket, pipe) is not noticed
+             * until the LKL slice expires — previously up to 10ms. */
             if (nh > 0) {
-                long r = poll((struct pollfd *) hfds, (nfds_t) nh, 0);
+                long r = poll((struct pollfd *) hfds, (nfds_t) nh, wait_ms);
                 if (r > 0) {
                     for (i = 0; i < nfds; i++) {
                         if (map_h[i] >= 0)
                             tfds[i].revents = hfds[map_h[i]].revents;
                     }
-                    ready += r;
                 }
             }
-            if (ready == 0 && nl > 0) {
-                long slice = 0;
+            if (nl > 0) {
+                struct timespec ts;
 
-                if (timeout_ms != 0) {
-                    slice = 10;
-                    if (timeout_ms > 0) {
-                        clock_gettime(CLOCK_MONOTONIC, &tn);
-                        long elapsed = (tn.tv_sec - t0.tv_sec) * 1000 +
-                                       (tn.tv_nsec - t0.tv_nsec) / 1000000;
-                        long rem = timeout_ms - elapsed;
-                        if (rem <= 0) {
-                            result = 0;
-                            break;
-                        }
-                        if (rem < slice)
-                            slice = rem;
-                    }
+                if (nh > 0) {
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = 0;
+                } else {
+                    ts.tv_sec = wait_ms / 1000;
+                    ts.tv_nsec = (long) (wait_ms % 1000) * 1000000;
                 }
-                struct timespec ts = {slice / 1000,
-                                      (slice % 1000) * 1000000};
                 long r = lkl_syscall6(ctx->sysnrs->ppoll,
                                       (long) (uintptr_t) lfds, nl,
                                       (long) (uintptr_t) &ts, 0, 0, 0);
@@ -9981,34 +9989,18 @@ static struct kbox_dispatch forward_poll_mixed(
                     break;
                 }
                 if (r > 0) {
-                    long cnt = 0;
-                    for (i = 0; i < nfds; i++) {
-                        if (map_l[i] >= 0) {
-                            tfds[i].revents = lfds[map_l[i]].revents;
-                            if (tfds[i].revents)
-                                cnt++;
-                        }
-                    }
-                    result = cnt;
-                    break;
-                }
-            }
-            if (ready > 0) {
-                if (nl > 0) {
-                    struct timespec z = {0, 0};
-                    (void) lkl_syscall6(ctx->sysnrs->ppoll,
-                                        (long) (uintptr_t) lfds, nl,
-                                        (long) (uintptr_t) &z, 0, 0, 0);
                     for (i = 0; i < nfds; i++) {
                         if (map_l[i] >= 0)
                             tfds[i].revents = lfds[map_l[i]].revents;
                     }
                 }
-                long cnt = 0;
-                for (i = 0; i < nfds; i++) {
-                    if (tfds[i].revents)
-                        cnt++;
-                }
+            }
+            long cnt = 0;
+            for (i = 0; i < nfds; i++) {
+                if (tfds[i].revents)
+                    cnt++;
+            }
+            if (cnt > 0) {
                 result = cnt;
                 break;
             }

@@ -90,6 +90,7 @@ typedef struct {
     int active;
     char id[128];
     int client;
+    unsigned char suppress_started;
 } job_t;
 
 static client_t g_clients[MAX_CLIENTS];
@@ -353,9 +354,15 @@ static int send_agent_frame(int type, const unsigned char *payload, size_t len) 
     if (g_kbox_in < 0) return -1;
     unsigned char hdr[5] = {(unsigned char)(len >> 24), (unsigned char)(len >> 16),
                             (unsigned char)(len >> 8), (unsigned char)len, (unsigned char)type};
-    if (write_all(g_kbox_in, hdr, 5) < 0) return -1;
-    if (len && write_all(g_kbox_in, payload, len) < 0) return -1;
-    return 0;
+    /* One write instead of header+payload split: avoids waking the guest
+     * agent after a partial frame and halves pipe syscalls per request. */
+    unsigned char *b = malloc(5 + len);
+    if (!b) return -1;
+    memcpy(b, hdr, 5);
+    if (len) memcpy(b + 5, payload, len);
+    int rc = write_all(g_kbox_in, b, 5 + len);
+    free(b);
+    return rc;
 }
 
 static void send_agent_exec(const char *id, int argc, char **argv, const char *cwd,
@@ -811,6 +818,8 @@ bdone:
     for (uint32_t i = 0; i < envc; i++) {
         if (rd_str(&r, &keys[i]) < 0 || rd_str(&r, &vals[i]) < 0) goto err;
     }
+    unsigned char cflags = 0;
+    if (r.off < plen) cflags = payload[r.off++];
     char gen[64];
     if (!id[0]) snprintf(gen, sizeof(gen), "j%u", g_next_id++);
     const char *jid = id[0] ? id : gen;
@@ -828,8 +837,19 @@ bdone:
         free_buf(&e);
         goto done;
     }
-    send_agent_exec(jid, (int)argc, argv, cwd, timeout, stdin_data,
-                    (size_t)stdin_len, has_stdin, (int)envc, keys, vals);
+    if (cflags & 2) {
+        job_t *nj = find_job(jid);
+        if (nj) nj->suppress_started = 1;
+    }
+    if (id[0]) {
+        /* Client selected the job id, so the validated request payload already
+         * has the exact AG_EXEC wire shape.  Forward it without rebuilding the
+         * argv/env encoding. */
+        send_agent_frame(AG_EXEC, payload, plen);
+    } else {
+        send_agent_exec(jid, (int)argc, argv, cwd, timeout, stdin_data,
+                        (size_t)stdin_len, has_stdin, (int)envc, keys, vals);
+    }
     goto done;
 err:
     {
@@ -877,8 +897,10 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
         if (rd_str(&r, &id) < 0) return;
         job_t *job = find_job(id);
         if (job) {
-            client_t *c = &g_clients[job->client];
-            if (c->active) client_queue_frame(c, type, payload, plen);
+            if (!(type == AG_STARTED && job->suppress_started)) {
+                client_t *c = &g_clients[job->client];
+                if (c->active) client_queue_frame(c, type, payload, plen);
+            }
             if (type == AG_EXIT || type == AG_ERROR) remove_job(job);
         }
         free(id);
@@ -921,6 +943,8 @@ static void handle_agent_read(void) {
 }
 
 /* ---------- client socket ---------- */
+static void handle_client_read(int ci);
+
 static void accept_clients(void) {
     for (;;) {
         int fd = accept(g_listen_fd, NULL, NULL);
@@ -937,6 +961,9 @@ static void accept_clients(void) {
         memset(&g_clients[slot], 0, sizeof(g_clients[slot]));
         g_clients[slot].fd = fd;
         g_clients[slot].active = 1;
+        /* The request is often already queued in the socket buffer.  Read it
+         * now instead of waiting for the next poll() iteration. */
+        handle_client_read(slot);
     }
 }
 

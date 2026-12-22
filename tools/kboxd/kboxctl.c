@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -206,7 +207,14 @@ static int json_bool(const char *json, const char *key) {
     return strncmp(p, "true", 4) == 0;
 }
 
+static int g_preconnected_fd = -1;
+
 static int connect_sock(const char *path) {
+    if (g_preconnected_fd >= 0) {
+        int pfd = g_preconnected_fd;
+        g_preconnected_fd = -1;
+        return pfd;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) { perror("socket"); return -1; }
     struct sockaddr_un sa;
@@ -231,6 +239,19 @@ static int bin_get_str(const unsigned char *p, size_t len, size_t *off, char **o
 static int send_bin_empty(int fd, int type) {
     unsigned char hdr[5] = {0, 0, 0, 0, (unsigned char)type};
     return write_all(fd, hdr, 5);
+}
+static int send_bin_frame(int fd, int type, const unsigned char *payload, size_t len) {
+    unsigned char *b = malloc(5 + len);
+    if (!b) return -1;
+    b[0] = (unsigned char)(len >> 24);
+    b[1] = (unsigned char)(len >> 16);
+    b[2] = (unsigned char)(len >> 8);
+    b[3] = (unsigned char)len;
+    b[4] = (unsigned char)type;
+    if (len) memcpy(b + 5, payload, len);
+    int rc = write_all(fd, b, 5 + len);
+    free(b);
+    return rc;
 }
 static int bin_get_u32(const unsigned char *p, size_t len, size_t *off, uint32_t *v) {
     if (*off + 4 > len) return -1;
@@ -447,7 +468,13 @@ static int send_bin_exec(int fd, char **cmd_argv, int cmd_argc,
                          const unsigned char *stdin_data, size_t stdin_len,
                          int has_stdin) {
     buf_t p = {0};
-    put_str(&p, "");
+    char jid[96];
+    struct timespec jts;
+    clock_gettime(CLOCK_MONOTONIC, &jts);
+    snprintf(jid, sizeof(jid), "j%d-%llu", (int)getpid(),
+             (unsigned long long)jts.tv_sec * 1000ull +
+                 (unsigned long long)jts.tv_nsec / 1000000ull);
+    put_str(&p, jid);
     put_str(&p, cwd);
     put_u32be(&p, timeout_s > 0 ? (uint32_t)(timeout_s * 1000.0 + 0.5) : 0);
     if (has_stdin) {
@@ -469,11 +496,7 @@ static int send_bin_exec(int fd, char **cmd_argv, int cmd_argc,
     }
     unsigned char flags = keep ? 1 : 0;
     bput(&p, &flags, 1);
-    unsigned char hdr[5] = {(unsigned char)(p.len >> 24), (unsigned char)(p.len >> 16),
-                            (unsigned char)(p.len >> 8), (unsigned char)p.len,
-                            (unsigned char)CLI_EXEC};
-    int rc = 0;
-    if (write_all(fd, hdr, 5) < 0 || write_all(fd, p.p, p.len) < 0) rc = -1;
+    int rc = send_bin_frame(fd, CLI_EXEC, (const unsigned char *)p.p, p.len);
     free(p.p);
     return rc;
 }
@@ -498,11 +521,7 @@ static int send_bin_batch(int fd, char **starts[], int *lens, int ncmds,
         put_u32be(&p, (uint32_t)lens[c]);
         for (int a = 0; a < lens[c]; a++) put_str(&p, starts[c][a]);
     }
-    unsigned char hdr[5] = {(unsigned char)(p.len >> 24), (unsigned char)(p.len >> 16),
-                            (unsigned char)(p.len >> 8), (unsigned char)p.len,
-                            (unsigned char)CLI_BATCH};
-    int rc = 0;
-    if (write_all(fd, hdr, 5) < 0 || write_all(fd, p.p, p.len) < 0) rc = -1;
+    int rc = send_bin_frame(fd, CLI_BATCH, (const unsigned char *)p.p, p.len);
     free(p.p);
     return rc;
 }
@@ -641,9 +660,88 @@ static int run_bin_exec_response(int fd, int print_id) {
     return exit_code;
 }
 
+static int kbox_socket_connect(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(sa.sun_path)) { close(fd); return -1; }
+    strcpy(sa.sun_path, path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* When invoked as "krun" (same static binary/symlink), act as the single-shot
+ * daemon fast launcher: rewrite argv to kboxctl's own "exec" mode in-process
+ * instead of exec'ing kboxctl a second time; fall back to krun.sh when the
+ * daemon socket is not ready or kbox options/TTY stdin are present. */
+static int krun_rewrite_args(int *argc_io, char ***argv_io) {
+    int argc = *argc_io;
+    char **argv = *argv_io;
+    const char *host = getenv("KBOX_KRUN_HOST");
+    if (!host || !*host) host = "/var/lib/kbox";
+    char sock[512], fallback[512];
+    snprintf(sock, sizeof(sock), "%s/kboxd.sock", host);
+    snprintf(fallback, sizeof(fallback), "%s/krun.sh", host);
+
+    int argi = 1, fast = 1;
+    if (argc > 1) {
+        if (strcmp(argv[1], "--") == 0) {
+            argi = 2;
+            if (argi >= argc) fast = 0;
+        } else if (argv[1][0] == '-') {
+            fast = 0;
+        }
+    } else {
+        fast = 0;
+    }
+    if (fast && !isatty(STDIN_FILENO)) {
+        int pre = kbox_socket_connect(sock);
+        if (pre >= 0) {
+            int n = argc - argi;
+            char **na = calloc((size_t)n + 9, sizeof(char *));
+            if (na) {
+                int j = 0;
+                na[j++] = argv[0];
+                na[j++] = "--socket";
+                na[j++] = sock;
+                na[j++] = "exec";
+                na[j++] = "--inherit-env";
+                na[j++] = "--stdin";
+                na[j++] = "--";
+                for (int i = argi; i < argc; i++) na[j++] = argv[i];
+                na[j] = NULL;
+                g_preconnected_fd = pre;
+                *argc_io = j;
+                *argv_io = na;
+                return 1;
+            }
+            close(pre);
+        }
+    }
+    char **fa = calloc((size_t)argc + 2, sizeof(char *));
+    if (fa) {
+        fa[0] = fallback;
+        for (int i = 1; i < argc; i++) fa[i] = argv[i];
+        fa[argc] = NULL;
+        execv(fallback, fa);
+    }
+    fprintf(stderr, "krun: exec fallback %s: %s\n", fallback, strerror(errno));
+    return -1;
+}
+
 extern char **environ;
 
 int main(int argc, char **argv) {
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    if (strcmp(base, "krun") == 0) {
+        if (krun_rewrite_args(&argc, &argv) < 0) return 127;
+    }
     const char *sock = getenv("KBOX_D_SOCK");
     if (!sock || !*sock) sock = DEFAULT_SOCK;
     int i = 1;
@@ -667,11 +765,8 @@ int main(int argc, char **argv) {
         if (fd < 0) return 1;
         buf_t p = {0};
         put_str(&p, argv[i]);
-        unsigned char hdr[5] = {(unsigned char)(p.len >> 24), (unsigned char)(p.len >> 16),
-                                (unsigned char)(p.len >> 8), (unsigned char)p.len,
-                                (unsigned char)CLI_CANCEL};
         int rc = 1;
-        if (write_all(fd, hdr, 5) == 0 && write_all(fd, p.p, p.len) == 0) {
+        if (send_bin_frame(fd, CLI_CANCEL, (const unsigned char *)p.p, p.len) == 0) {
             int rtype = 0; unsigned char *rp = NULL; uint32_t plen = 0;
             if (read_bin_frame(fd, &rtype, &rp, &plen) == 0) {
                 if (rtype == CLI_CANCELLED) {
@@ -727,6 +822,9 @@ int main(int argc, char **argv) {
             char tmp[65536];
             ssize_t r;
             while ((r = read(0, tmp, sizeof(tmp))) > 0) bput(&in, tmp, (size_t)r);
+            /* An empty non-TTY stdin is indistinguishable from /dev/null for
+             * the child; avoid an unnecessary guest stdin pipe per krun job. */
+            if (in.len == 0) use_stdin = 0;
         }
         char *all_envs[512]; int nall = 0;
         if (inherit_env) {

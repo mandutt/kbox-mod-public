@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1257,23 +1258,32 @@ fail_early:
 
 /* --- exec pathname rewrite helpers (supervisor mode) ---------------------- */
 
-/* Stack pointer of a tracee blocked in the seccomp notification. */
+/* Stack pointer of a tracee blocked in the seccomp notification.
+ * /proc/<pid>/syscall can transiently report "running" right after the
+ * notification is delivered, before the tracee sleeps.  Under concurrent
+ * supervisors that made exec_guest_sp() return 0 ~0.3% of the time and
+ * disabled argv/env relocation, corrupting busybox applet names ("14: applet
+ * not found").  Retry briefly instead of falling back to an unsafe write. */
 static uint64_t exec_guest_sp(pid_t pid)
 {
     char path[64];
-    FILE *fp;
     unsigned long nr;
     unsigned long long a0, a1, a2, a3, a4, a5, sp, pc;
     int n;
 
     snprintf(path, sizeof(path), "/proc/%d/syscall", (int) pid);
-    fp = fopen(path, "re");
-    if (!fp)
-        return 0;
-    n = fscanf(fp, "%lu %llx %llx %llx %llx %llx %llx %llx %llx", &nr, &a0,
-               &a1, &a2, &a3, &a4, &a5, &sp, &pc);
-    fclose(fp);
-    return n >= 8 ? (uint64_t) sp : 0;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        FILE *fp = fopen(path, "re");
+        if (fp) {
+            n = fscanf(fp, "%lu %llx %llx %llx %llx %llx %llx %llx %llx",
+                       &nr, &a0, &a1, &a2, &a3, &a4, &a5, &sp, &pc);
+            fclose(fp);
+            if (n >= 8)
+                return (uint64_t) sp;
+        }
+        usleep(200);
+    }
+    return 0;
 }
 
 /* Is [addr, addr+len) inside a writable mapping of the tracee? */
@@ -1431,6 +1441,21 @@ static int exec_addfd_tracked(struct kbox_supervisor_ctx *ctx,
     return tfd;
 }
 
+static int exec_addfd_tracked_at(struct kbox_supervisor_ctx *ctx,
+                                 const struct kbox_syscall_request *req,
+                                 int fd,
+                                 int target_fd,
+                                 uint32_t flags)
+{
+    int tfd = request_addfd_at(ctx, req, fd, target_fd, flags);
+    if (tfd >= 0) {
+        track_host_passthrough_fd(ctx->fd_table, tfd);
+        if (flags & O_CLOEXEC)
+            kbox_fd_table_set_cloexec(ctx->fd_table, tfd, 1);
+    }
+    return tfd;
+}
+
 static void exec_tmp_unlink_one(struct kbox_supervisor_ctx *ctx,
                                 const char *path)
 {
@@ -1498,6 +1523,176 @@ static int exec_memfd_is_script(int memfd)
 static int exec_redirect_script(struct kbox_supervisor_ctx *ctx,
                                 const struct kbox_syscall_request *req,
                                 int memfd, int depth);
+
+/* Supervisor-wide cache for the static guest vpid interpreter memfd.  The
+ * file is fixed inside the guest image, while opening it from LKL and copying
+ * it into a fresh memfd on every static exec cost ~0.2-0.3 ms on the single
+ * shot path.  Callers must not close the returned fd. */
+static pthread_mutex_t g_vpid_interp_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_vpid_interp_cache_fd = -1;
+static char g_vpid_interp_cache_path[256];
+
+static int exec_vpid_interp_memfd(struct kbox_supervisor_ctx *ctx,
+                                  const char *guest_interp)
+{
+    int fd = -1;
+    long ilkl;
+    int memfd;
+
+    pthread_mutex_lock(&g_vpid_interp_cache_mu);
+    if (g_vpid_interp_cache_fd >= 0 &&
+        strcmp(g_vpid_interp_cache_path, guest_interp) == 0) {
+        fd = g_vpid_interp_cache_fd;
+        pthread_mutex_unlock(&g_vpid_interp_cache_mu);
+        return fd;
+    }
+    ilkl = kbox_lkl_openat(ctx->sysnrs, AT_FDCWD_LINUX, guest_interp,
+                           O_RDONLY, 0);
+    if (ilkl >= 0) {
+        memfd = kbox_shadow_create(ctx->sysnrs, ilkl);
+        kbox_lkl_close(ctx->sysnrs, ilkl);
+        if (memfd >= 0) {
+            if (g_vpid_interp_cache_fd >= 0)
+                close(g_vpid_interp_cache_fd);
+            g_vpid_interp_cache_fd = memfd;
+            snprintf(g_vpid_interp_cache_path,
+                     sizeof(g_vpid_interp_cache_path), "%s", guest_interp);
+            fd = memfd;
+        } else {
+            fd = memfd;
+        }
+    } else {
+        fd = (int) ilkl;
+    }
+    pthread_mutex_unlock(&g_vpid_interp_cache_mu);
+    return fd;
+}
+
+/* Static guest executable template cache.  Static binaries need the vpid
+ * interpreter appended as PT_INTERP; the path contains the tracee FD number,
+ * so use a fixed high FD for the interpreter and cache a sealed memfd keyed by
+ * the guest inode.  Repeated single-shot commands then skip the LKL->memfd
+ * copy and ELF header rewrite completely.  A busy/occupied fixed FD simply
+ * falls back to the per-exec path. */
+#define KBOX_EXEC_FIXED_INTERP_FD 1000
+#define KBOX_EXEC_TEMPLATE_MAX 8
+
+struct exec_template_entry {
+    int used;
+    int fd;
+    int interp_fd;
+    uint64_t dev;
+    uint64_t ino;
+    int64_t size;
+    int64_t mtime_sec;
+    uint64_t mtime_nsec;
+    int64_t ctime_sec;
+    uint64_t ctime_nsec;
+};
+
+static pthread_mutex_t g_exec_template_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct exec_template_entry g_exec_templates[KBOX_EXEC_TEMPLATE_MAX];
+static unsigned g_exec_template_next;
+
+static const char *exec_default_interp_path(void)
+{
+    const char *guest_interp = getenv("KBOX_VPID_INTERP");
+    if (!guest_interp || !*guest_interp)
+        guest_interp = "/usr/lib/libkbox_vpid_interp";
+    return guest_interp;
+}
+
+static int exec_template_try_hit(struct kbox_supervisor_ctx *ctx,
+                                 const struct kbox_syscall_request *req,
+                                 const struct kbox_lkl_stat *kst,
+                                 int *out_tfd)
+{
+    int hit = 0;
+
+    pthread_mutex_lock(&g_exec_template_mu);
+    for (int i = 0; i < KBOX_EXEC_TEMPLATE_MAX; i++) {
+        struct exec_template_entry *e = &g_exec_templates[i];
+        if (!e->used)
+            continue;
+        if (e->dev != kst->st_dev || e->ino != kst->st_ino ||
+            e->size != kst->st_size ||
+            e->mtime_sec != kst->st_mtime_sec ||
+            e->mtime_nsec != kst->st_mtime_nsec ||
+            e->ctime_sec != kst->st_ctime_sec ||
+            e->ctime_nsec != kst->st_ctime_nsec)
+            continue;
+        int itfd = exec_addfd_tracked_at(ctx, req, e->interp_fd,
+                                         KBOX_EXEC_FIXED_INTERP_FD,
+                                         O_CLOEXEC);
+        if (itfd == KBOX_EXEC_FIXED_INTERP_FD) {
+            int tfd = exec_addfd_tracked(ctx, req, e->fd, O_CLOEXEC);
+            if (tfd >= 0) {
+                *out_tfd = tfd;
+                hit = 1;
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_exec_template_mu);
+    return hit;
+}
+
+static void exec_template_store(int exec_memfd,
+                                const struct kbox_lkl_stat *kst,
+                                int interp_memfd)
+{
+    int fd = fcntl(exec_memfd, F_DUPFD_CLOEXEC, 0);
+    int ifd = fcntl(interp_memfd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0 || ifd < 0) {
+        if (fd >= 0)
+            close(fd);
+        if (ifd >= 0)
+            close(ifd);
+        return;
+    }
+    pthread_mutex_lock(&g_exec_template_mu);
+    int slot = -1;
+    for (int i = 0; i < KBOX_EXEC_TEMPLATE_MAX; i++) {
+        struct exec_template_entry *e = &g_exec_templates[i];
+        if (!e->used) {
+            if (slot < 0)
+                slot = i;
+            continue;
+        }
+        if (e->dev == kst->st_dev && e->ino == kst->st_ino &&
+            e->size == kst->st_size &&
+            e->mtime_sec == kst->st_mtime_sec &&
+            e->mtime_nsec == kst->st_mtime_nsec &&
+            e->ctime_sec == kst->st_ctime_sec &&
+            e->ctime_nsec == kst->st_ctime_nsec) {
+            close(e->fd);
+            close(e->interp_fd);
+            e->used = 0;
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = (int) (g_exec_template_next % KBOX_EXEC_TEMPLATE_MAX);
+        g_exec_template_next++;
+        if (g_exec_templates[slot].used) {
+            close(g_exec_templates[slot].fd);
+            close(g_exec_templates[slot].interp_fd);
+        }
+    }
+    struct exec_template_entry *e = &g_exec_templates[slot];
+    e->used = 1;
+    e->fd = fd;
+    e->interp_fd = ifd;
+    e->dev = kst->st_dev;
+    e->ino = kst->st_ino;
+    e->size = kst->st_size;
+    e->mtime_sec = kst->st_mtime_sec;
+    e->mtime_nsec = kst->st_mtime_nsec;
+    e->ctime_sec = kst->st_ctime_sec;
+    e->ctime_nsec = kst->st_ctime_nsec;
+    pthread_mutex_unlock(&g_exec_template_mu);
+}
 
 /* Memfd holding the guest interpreter at interp_path.  When that interpreter
  * is itself dynamic, its PT_INTERP is patched to another injected memfd, so
@@ -1597,6 +1792,54 @@ static int exec_script_wrapper_memfd(struct kbox_supervisor_ctx *ctx)
         return -1;
     }
     return memfd;
+}
+
+/* Cached script wrapper template.  The freestanding wrapper is fixed in the
+ * guest image; its ELF PT_INTERP is patched once to /proc/self/fd/1000 and the
+ * resulting memfd is reused with the supervisor-wide vpid interpreter cache.
+ * A busy FD 1000 or template build failure falls back to the per-exec path. */
+static pthread_mutex_t g_scriptwrap_template_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_scriptwrap_template_fd = -1;
+
+static int exec_script_wrapper_template(struct kbox_supervisor_ctx *ctx,
+                                        const struct kbox_syscall_request *req,
+                                        int *ok)
+{
+    int fd = -1;
+    int im;
+    int tfd;
+
+    *ok = 0;
+    pthread_mutex_lock(&g_scriptwrap_template_mu);
+    if (g_scriptwrap_template_fd < 0) {
+        int w = exec_script_wrapper_memfd(ctx);
+        if (w >= 0) {
+            im = exec_vpid_interp_memfd(ctx, exec_default_interp_path());
+            if (im >= 0 && kbox_vpid_elf_add_interp(w, "/proc/self/fd/1000") == 0)
+                g_scriptwrap_template_fd = w;
+            else
+                close(w);
+        }
+    }
+    if (g_scriptwrap_template_fd >= 0)
+        fd = fcntl(g_scriptwrap_template_fd, F_DUPFD_CLOEXEC, 0);
+    pthread_mutex_unlock(&g_scriptwrap_template_mu);
+    if (fd < 0)
+        return -1;
+
+    im = exec_vpid_interp_memfd(ctx, exec_default_interp_path());
+    if (im < 0) {
+        close(fd);
+        return -1;
+    }
+    tfd = exec_addfd_tracked_at(ctx, req, im, KBOX_EXEC_FIXED_INTERP_FD,
+                                O_CLOEXEC);
+    if (tfd != KBOX_EXEC_FIXED_INTERP_FD) {
+        close(fd);
+        return -1;
+    }
+    *ok = 1;
+    return fd;
 }
 
 /* Rewrite the script's first line so the kernel starts the injected guest
@@ -1847,6 +2090,9 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                                     int is_execveat)
 {
     pid_t pid = kbox_syscall_request_pid(req);
+    struct kbox_lkl_stat exec_kst;
+    int exec_have_kst = 0;
+    int tracee_exec_fd = -1;
     if (kbox_state_slot_get()->clone_vm_child) {
         fprintf(stderr,
                 "kbox: %s in CLONE_VM vfork child is unsupported in "
@@ -1930,6 +2176,20 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
     if (lkl_fd < 0)
         return kbox_dispatch_errno((int) (-lkl_fd));
 
+    if (!request_uses_trap_signals(req)) {
+        const char *vpid_env = getenv("KBOX_VPID");
+        if (!(vpid_env && strcmp(vpid_env, "0") == 0) &&
+            kbox_lkl_fstat(ctx->sysnrs, lkl_fd, &exec_kst) == 0) {
+            exec_have_kst = 1;
+            if (exec_template_try_hit(ctx, req, &exec_kst,
+                                      &tracee_exec_fd)) {
+                lkl_close_and_invalidate(ctx, lkl_fd);
+                snprintf(exe_record, sizeof(exe_record), "%s", translated);
+                goto exec_ready;
+            }
+        }
+    }
+
     /* Create a memfd with the binary contents. */
     int exec_memfd = kbox_shadow_create(ctx->sysnrs, lkl_fd);
     if (getenv("KBOX_EXEC_DEBUG"))
@@ -2002,11 +2262,20 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                  * kernel resolves /proc/self/fd/N via open_exec() before
                  * begin_new_exec() closes CLOEXEC descriptors.
                  */
-                int tracee_interp_fd =
-                    exec_addfd_tracked(ctx, req, interp_memfd, O_CLOEXEC);
-                close(interp_memfd);
+                int fixed_interp = 0;
+                int tracee_interp_fd = exec_addfd_tracked_at(
+                    ctx, req, interp_memfd, KBOX_EXEC_FIXED_INTERP_FD,
+                    O_CLOEXEC);
+                if (tracee_interp_fd == KBOX_EXEC_FIXED_INTERP_FD) {
+                    fixed_interp = 1;
+                } else {
+                    tracee_interp_fd = exec_addfd_tracked(ctx, req,
+                                                          interp_memfd,
+                                                          O_CLOEXEC);
+                }
 
                 if (tracee_interp_fd < 0) {
+                    close(interp_memfd);
                     close(exec_memfd);
                     return kbox_dispatch_errno(-tracee_interp_fd);
                 }
@@ -2019,6 +2288,7 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                                        "/proc/self/fd/%d", tracee_interp_fd);
 
                 if ((uint64_t) (new_len + 1) > pt_filesz) {
+                    close(interp_memfd);
                     close(exec_memfd);
                     return kbox_dispatch_errno(ENOMEM);
                 }
@@ -2032,9 +2302,14 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
 
                 if (pwrite(exec_memfd, patch, patch_len, (off_t) pt_offset) !=
                     (ssize_t) patch_len) {
+                    close(interp_memfd);
                     close(exec_memfd);
                     return kbox_dispatch_errno(EIO);
                 }
+
+                if (fixed_interp && exec_have_kst)
+                    exec_template_store(exec_memfd, &exec_kst, interp_memfd);
+                close(interp_memfd);
 
                 if (ctx->verbose)
                     fprintf(stderr,
@@ -2047,39 +2322,42 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
                  * installs the SIGSYS handler/filter itself at startup. */
                 const char *vpid_env = getenv("KBOX_VPID");
                 if (!(vpid_env && strcmp(vpid_env, "0") == 0)) {
-                    const char *guest_interp = getenv("KBOX_VPID_INTERP");
-                    long ilkl;
+                    const char *guest_interp = exec_default_interp_path();
                     int imemfd;
                     int tfd;
+                    int fixed_tfd = -1;
                     char ipath[64];
 
-                    if (!guest_interp || !*guest_interp)
-                        guest_interp = "/usr/lib/libkbox_vpid_interp";
-                    ilkl = kbox_lkl_openat(ctx->sysnrs, AT_FDCWD_LINUX,
-                                           guest_interp, O_RDONLY, 0);
-                    if (ilkl >= 0) {
-                        imemfd = kbox_shadow_create(ctx->sysnrs, ilkl);
-                        kbox_lkl_close(ctx->sysnrs, ilkl);
-                        if (imemfd >= 0) {
-                            tfd = exec_addfd_tracked(ctx, req, imemfd, O_CLOEXEC);
-                            close(imemfd);
-                            if (tfd >= 0) {
-                                snprintf(ipath, sizeof(ipath),
-                                         "/proc/self/fd/%d", tfd);
-                                int prc = kbox_vpid_elf_add_interp(exec_memfd,
-                                                                   ipath);
-                                if (prc < 0 && ctx->verbose)
-                                    fprintf(stderr,
-                                            "kbox: exec %s: cannot add vpid "
-                                            "PT_INTERP: %d\n",
-                                            pathbuf, prc);
-                            }
+                    imemfd = exec_vpid_interp_memfd(ctx, guest_interp);
+                    if (imemfd >= 0) {
+                        tfd = exec_addfd_tracked_at(ctx, req, imemfd,
+                                                    KBOX_EXEC_FIXED_INTERP_FD,
+                                                    O_CLOEXEC);
+                        if (tfd == KBOX_EXEC_FIXED_INTERP_FD) {
+                            fixed_tfd = tfd;
+                        } else {
+                            tfd = exec_addfd_tracked(ctx, req, imemfd,
+                                                     O_CLOEXEC);
+                        }
+                        if (tfd >= 0) {
+                            snprintf(ipath, sizeof(ipath),
+                                     "/proc/self/fd/%d", tfd);
+                            int prc = kbox_vpid_elf_add_interp(exec_memfd,
+                                                               ipath);
+                            if (prc == 0 && fixed_tfd >= 0 && exec_have_kst)
+                                exec_template_store(exec_memfd, &exec_kst,
+                                                    imemfd);
+                            if (prc < 0 && ctx->verbose)
+                                fprintf(stderr,
+                                        "kbox: exec %s: cannot add vpid "
+                                        "PT_INTERP: %d\n",
+                                        pathbuf, prc);
                         }
                     } else if (ctx->verbose) {
                         fprintf(stderr,
                                 "kbox: exec %s: vpid interpreter %s: %s\n",
                                 pathbuf, guest_interp,
-                                kbox_err_text(ilkl));
+                                kbox_err_text(imemfd));
                     }
                 }
             }
@@ -2101,28 +2379,33 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
 
     int script_uses_wrapper = 0;
     if (exec_is_script) {
-        int wmemfd = exec_script_wrapper_memfd(ctx);
+        int wmemfd = -1;
         int wrapper_ready = 0;
-        if (wmemfd >= 0) {
-            const char *vpid_env = getenv("KBOX_VPID");
-            if (vpid_env && strcmp(vpid_env, "0") == 0) {
+        const char *vpid_env = getenv("KBOX_VPID");
+        int vpid_on = !(vpid_env && strcmp(vpid_env, "0") == 0);
+        if (vpid_on) {
+            int tpl_ok = 0;
+            int tpl = exec_script_wrapper_template(ctx, req, &tpl_ok);
+            if (tpl >= 0 && tpl_ok) {
+                wmemfd = tpl;
                 wrapper_ready = 1;
-            } else {
-                /* A static guest process runs under the vpid SIGSYS interp;
-                 * the wrapper inherits that filter after fork+exec, so attach
-                 * the same interpreter to install a handler for trapped calls. */
-                const char *guest_interp = getenv("KBOX_VPID_INTERP");
-                if (!guest_interp || !*guest_interp)
-                    guest_interp = "/usr/lib/libkbox_vpid_interp";
-                long ilkl = kbox_lkl_openat(ctx->sysnrs, AT_FDCWD_LINUX,
-                                            guest_interp, O_RDONLY, 0);
-                if (ilkl >= 0) {
-                    int imemfd = kbox_shadow_create(ctx->sysnrs, ilkl);
-                    lkl_close_and_invalidate(ctx, ilkl);
+            } else if (tpl >= 0) {
+                close(tpl);
+            }
+        }
+        if (!wrapper_ready) {
+            wmemfd = exec_script_wrapper_memfd(ctx);
+            if (wmemfd >= 0) {
+                if (!vpid_on) {
+                    wrapper_ready = 1;
+                } else {
+                    /* A static guest process runs under the vpid SIGSYS interp;
+                     * the wrapper inherits that filter after fork+exec, so attach
+                     * the same interpreter to install a handler for trapped calls. */
+                    const char *guest_interp = exec_default_interp_path();
+                    int imemfd = exec_vpid_interp_memfd(ctx, guest_interp);
                     if (imemfd >= 0) {
-                        int tfd = exec_addfd_tracked(ctx, req, imemfd,
-                                                     O_CLOEXEC);
-                        close(imemfd);
+                        int tfd = exec_addfd_tracked(ctx, req, imemfd, O_CLOEXEC);
                         if (tfd >= 0) {
                             char ipath[64];
                             snprintf(ipath, sizeof(ipath), "/proc/self/fd/%d",
@@ -2153,7 +2436,7 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
      * table clean after exec succeeds, but a script's interpreter reopens its
      * argv[1] (/dev/fd/N) after exec - that fd has to survive.
      */
-    int tracee_exec_fd =
+    tracee_exec_fd =
         exec_addfd_tracked(ctx, req, exec_memfd,
                            (exec_is_script && !script_uses_wrapper) ? 0
                                                                     : O_CLOEXEC);
@@ -2162,6 +2445,7 @@ struct kbox_dispatch forward_execve(const struct kbox_syscall_request *req,
     if (tracee_exec_fd < 0)
         return kbox_dispatch_errno(-tracee_exec_fd);
 
+exec_ready:
     if (exec_handoff_eligible(pid)) {
         /* Stack-safe supervisor exec handoff: do not touch the shared parent
          * address space (pathname/argv/envp).  Return a private token carrying
