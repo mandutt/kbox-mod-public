@@ -1491,6 +1491,18 @@ static void kbox_net_slot_release(int slot)
     __atomic_store_n(&g_net_slot_state->lock, 0, __ATOMIC_RELEASE);
 }
 
+enum kbox_keeper_phase {
+    KBOX_KEEPER_BOOTING = 0,
+    KBOX_KEEPER_DISK_ADDED,
+    KBOX_KEEPER_NET_ADDED,
+    KBOX_KEEPER_KERNEL_BOOTED,
+    KBOX_KEEPER_READY,
+    KBOX_KEEPER_SERVING,
+    KBOX_KEEPER_IDLE,
+    KBOX_KEEPER_SHUTDOWN,
+    KBOX_KEEPER_FAILED,
+};
+
 __attribute__((noreturn)) static void kbox_shared_keeper_main(
     const struct kbox_image_args *args,
     int image_fd,
@@ -1501,8 +1513,6 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
 {
     struct lkl_disk disk;
     int disk_id;
-    int net_added = 0;
-    int booted = 0;
     char mount_buf[256];
     char opts_buf[1024];
     const char *opts;
@@ -1512,14 +1522,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
     uid_t override_uid = (uid_t) -1;
     gid_t override_gid = (gid_t) -1;
     struct kbox_shared_boot_msg msg = {-1, 0};
-    enum kbox_keeper_phase {
-        KBOX_KEEPER_BOOTING = 0,
-        KBOX_KEEPER_READY,
-        KBOX_KEEPER_SERVING,
-        KBOX_KEEPER_IDLE,
-        KBOX_KEEPER_SHUTDOWN,
-        KBOX_KEEPER_FAILED,
-    } keeper_phase = KBOX_KEEPER_BOOTING;
+    enum kbox_keeper_phase keeper_phase = KBOX_KEEPER_BOOTING;
     long ret;
 
     (void) signal(SIGPIPE, SIG_IGN);
@@ -1551,14 +1554,15 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                 kbox_err_text((long) disk_id), disk_id);
         goto fail;
     }
+    keeper_phase = KBOX_KEEPER_DISK_ADDED;
     if (args->net) {
         if (kbox_net_add_device() < 0)
             goto fail;
-        net_added = 1;
+        keeper_phase = KBOX_KEEPER_NET_ADDED;
     }
     if (kbox_boot_kernel(args->cmdline) < 0)
         goto fail;
-    booted = 1;
+    keeper_phase = KBOX_KEEPER_KERNEL_BOOTED;
 
     opts = join_mount_opts(args, opts_buf, sizeof(opts_buf));
     if (!opts)
@@ -1916,25 +1920,28 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
     keeper_phase = KBOX_KEEPER_SHUTDOWN;
     if (sysnrs)
         (void) kbox_lkl_sync(sysnrs);
-    if (args->net && net_added)
+    if (args->net)
         kbox_net_cleanup();
     kbox_halt_kernel();
     _exit(0);
 
 fail:
-    keeper_phase = KBOX_KEEPER_FAILED;
-    msg.rc = -1;
+    {
+        enum kbox_keeper_phase fail_phase = keeper_phase;
+        keeper_phase = KBOX_KEEPER_FAILED;
+        msg.rc = -1;
     msg.err = errno;
     if (boot_fd >= 0) {
         (void) write(boot_fd, &msg, sizeof(msg));
         (void) close(boot_fd);
     }
     (void) close(life_fd);
-    if (args->net && net_added)
-        kbox_net_cleanup();
-    if (booted)
-        (void) kbox_halt_kernel();
-    _exit(1);
+        if (args->net && fail_phase >= KBOX_KEEPER_NET_ADDED)
+            kbox_net_cleanup();
+        if (fail_phase >= KBOX_KEEPER_KERNEL_BOOTED)
+            (void) kbox_halt_kernel();
+        _exit(1);
+    }
 }
 
 static int kbox_supervisor_vm_prepare(const struct kbox_image_args *args)

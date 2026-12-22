@@ -43,6 +43,11 @@ enum kbox_trap_sigmask_state {
     KBOX_TRAP_SIGMASK_TRACKED,
 };
 
+enum kbox_trap_thread_slot_state {
+    KBOX_TRAP_THREAD_SLOT_FREE = 0,
+    KBOX_TRAP_THREAD_SLOT_BOUND,
+};
+
 enum kbox_trap_service_state {
     KBOX_TRAP_SERVICE_STOPPED = 0,
     KBOX_TRAP_SERVICE_STARTING,
@@ -62,6 +67,7 @@ struct kbox_trap_thread_state {
     uint64_t host_fs_base;
     uint64_t guest_fs_base;
     int slot_index;
+    enum kbox_trap_thread_slot_state slot_state;
     void *active_ucontext;
     void *alt_stack_base;
     void *alt_stack_top;

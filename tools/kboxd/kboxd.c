@@ -110,6 +110,14 @@ typedef struct {
     enum kboxd_job_state state;
 } job_t;
 
+enum kboxd_heartbeat_state {
+    KBOX_HB_UNKNOWN = 0,
+    KBOX_HB_STOPPED,
+    KBOX_HB_HEALTHY,
+    KBOX_HB_PING_SENT,
+    KBOX_HB_TIMED_OUT,
+};
+
 enum kboxd_proc_state {
     KBOX_PROC_STOPPED = 0,
     KBOX_PROC_STARTING,
@@ -118,6 +126,7 @@ enum kboxd_proc_state {
 };
 
 static enum kboxd_proc_state g_proc_state = KBOX_PROC_STOPPED;
+static enum kboxd_heartbeat_state g_heartbeat_state = KBOX_HB_UNKNOWN;
 
 static inline void kboxd_proc_transition(enum kboxd_proc_state next) {
     g_proc_state = next;
@@ -652,6 +661,7 @@ static int start_kbox(void) {
     }
     g_last_pong = now_ms();
     g_last_ping = 0;
+    g_heartbeat_state = KBOX_HB_HEALTHY;
     logmsg("kbox ready pid=%d agent_pid=%u proto=binary", (int)pid, g_agent_pid);
     return 0;
 }
@@ -677,6 +687,7 @@ static void terminate_kbox(void) {
     if (kbox_out >= 0) close(kbox_out);
     kill_children();
     g_ready = 0;
+    g_heartbeat_state = KBOX_HB_STOPPED;
     kboxd_proc_transition(KBOX_PROC_STOPPED);
 }
 
@@ -965,7 +976,10 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
         rd_t r = {payload, plen, 0};
         char *id = NULL;
         if (rd_str(&r, &id) == 0) {
-            if (strcmp(id, "__heartbeat__") == 0) g_last_pong = now_ms();
+            if (strcmp(id, "__heartbeat__") == 0) {
+        g_last_pong = now_ms();
+        g_heartbeat_state = KBOX_HB_HEALTHY;
+    }
             free(id);
         }
         return;
@@ -1256,10 +1270,12 @@ int main(void) {
         if (g_ready && g_kbox_pid > 0) {
             uint64_t now = now_ms();
             if (g_hb_interval_ms > 0 && now - g_last_ping >= g_hb_interval_ms) {
+                g_heartbeat_state = KBOX_HB_PING_SENT;
                 send_agent_ping("__heartbeat__");
                 g_last_ping = now;
             }
             if (g_hb_timeout_ms > 0 && now - g_last_pong > g_hb_timeout_ms) {
+                g_heartbeat_state = KBOX_HB_TIMED_OUT;
                 restart_kbox("agent heartbeat timeout");
                 continue;
             }

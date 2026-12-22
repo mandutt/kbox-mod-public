@@ -57,6 +57,11 @@ enum kbox_trap_sigmask_pending_state {
     KBOX_TRAP_SIGMASK_APPLY_PENDING,
 };
 
+enum kbox_trap_host_altstack_state {
+    KBOX_TRAP_HOST_ALTSTACK_FREE = 0,
+    KBOX_TRAP_HOST_ALTSTACK_BUSY,
+};
+
 struct kbox_guest_sigwrap {
     int active;
     enum kbox_guest_sigwrap_state state;
@@ -89,6 +94,7 @@ struct kbox_state_slot {
     int trap_dispatch_gate_depth;
     enum kbox_trap_gate_state trap_dispatch_gate_state;
     int trap_alt_stack_busy;
+    enum kbox_trap_host_altstack_state trap_alt_stack_state;
     int clone_vm_child;
     struct kbox_syscall_trap_runtime *active_trap_runtime;
     struct kbox_rewrite_runtime *active_rewrite_runtime;

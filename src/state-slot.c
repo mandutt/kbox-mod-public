@@ -3,8 +3,13 @@
 
 #include <string.h>
 
+enum kbox_state_slot_registry_state {
+    KBOX_STATE_REGISTRY_UNINIT = 0,
+    KBOX_STATE_REGISTRY_INIT,
+};
+
 static struct kbox_state_slot g_state_slots[KBOX_STATE_SLOT_MAX];
-static int g_state_slots_initialized;
+static enum kbox_state_slot_registry_state g_state_slots_state;
 static uint32_t g_state_slot_next_generation = 1;
 
 struct kbox_state_slot *kbox_state_slots_current;
@@ -28,7 +33,7 @@ static void state_slot_reset_fields(struct kbox_state_slot *slot)
 
 int kbox_state_slot_init(void)
 {
-    if (g_state_slots_initialized)
+    if (g_state_slots_state == KBOX_STATE_REGISTRY_INIT)
         return 0;
     for (int i = 0; i < KBOX_STATE_SLOT_MAX; i++) {
         g_state_slots[i].index = i;
@@ -40,13 +45,13 @@ int kbox_state_slot_init(void)
     g_state_slots[0].owner_pid = 0;
     g_state_slots[0].generation = g_state_slot_next_generation++;
     kbox_state_slots_current = &g_state_slots[0];
-    g_state_slots_initialized = 1;
+    g_state_slots_state = KBOX_STATE_REGISTRY_INIT;
     return 0;
 }
 
 void kbox_state_slot_reset(void)
 {
-    g_state_slots_initialized = 0;
+    g_state_slots_state = KBOX_STATE_REGISTRY_UNINIT;
     memset(g_state_slots, 0, sizeof(g_state_slots));
     kbox_state_slots_current = NULL;
     g_state_slot_next_generation = 1;

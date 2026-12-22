@@ -109,6 +109,7 @@ static struct kbox_trap_thread_state *current_dispatch_thread;
 #define kt_trap_dispatch_gate_depth (kbox_state_slot_get()->trap_dispatch_gate_depth)
 #define kt_trap_dispatch_gate_state (kbox_state_slot_get()->trap_dispatch_gate_state)
 #define kt_trap_alt_stack_busy (kbox_state_slot_get()->trap_alt_stack_busy)
+#define kt_trap_alt_stack_state (kbox_state_slot_get()->trap_alt_stack_state)
 #define g_fallback_guest_altstack (kbox_state_slot_get()->fallback_guest_altstack)
 #define g_fallback_guest_altstack_valid (kbox_state_slot_get()->fallback_guest_altstack_valid)
 #define g_fallback_guest_altstack_on_stack (kbox_state_slot_get()->fallback_guest_altstack_on_stack)
@@ -253,6 +254,7 @@ void kbox_syscall_trap_child_reset(void)
     kt_trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     __atomic_store_n(&kt_trap_stranded_threads, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
+    kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
 
     if (!cur || !rt) {
         for (int i = 0; i < KBOX_TRAP_MAX_THREADS; i++) {
@@ -293,6 +295,7 @@ void kbox_syscall_trap_child_reset(void)
     }
     *cur = saved;
     cur->tid = tid;
+    cur->slot_state = KBOX_TRAP_THREAD_SLOT_BOUND;
     cur->slot_index = (int) (cur - trap_threads);
     cur->runtime = rt;
     cur->active_ucontext = NULL;
@@ -503,6 +506,7 @@ int kbox_syscall_trap_thread_bind(struct kbox_syscall_trap_runtime *runtime)
     memset(&slot->guest_altstack, 0, sizeof(slot->guest_altstack));
     slot->guest_altstack.ss_flags = SS_DISABLE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
+    slot->slot_state = KBOX_TRAP_THREAD_SLOT_BOUND;
     runtime->thread_state = slot;
     trap_thread_ctx_setup(slot, runtime);
     tls_bound_thread = slot;
@@ -564,6 +568,7 @@ int kbox_syscall_trap_thread_bind_lazy(struct kbox_syscall_trap_runtime *runtime
                                     ? KBOX_TRAP_ALTSTACK_INSTALLED
                                     : KBOX_TRAP_ALTSTACK_NONE;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
+    slot->slot_state = KBOX_TRAP_THREAD_SLOT_BOUND;
     if (!runtime->thread_state)
         runtime->thread_state = slot;
     trap_thread_ctx_setup(slot, runtime);
@@ -624,6 +629,7 @@ int kbox_syscall_trap_thread_bind_host(struct kbox_syscall_trap_runtime *runtime
     slot->pending_sigmask_apply = 0;
     slot->pending_sigmask_state = KBOX_TRAP_SIGMASK_APPLY_CLEAN;
     __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
+    slot->slot_state = KBOX_TRAP_THREAD_SLOT_BOUND;
     trap_thread_ctx_setup(slot, runtime);
     tls_bound_thread = slot;
     trap_bind_unlock();
@@ -660,6 +666,7 @@ void kbox_syscall_trap_thread_unbind(pid_t tid)
             if (tls_bound_thread == &trap_threads[i])
                 tls_bound_thread = NULL;
             __atomic_store_n(&trap_threads[i].tid, 0, __ATOMIC_RELEASE);
+            trap_threads[i].slot_state = KBOX_TRAP_THREAD_SLOT_FREE;
             trap_threads[i].runtime = NULL;
             trap_threads[i].host_fs_base = 0;
             trap_threads[i].guest_fs_base = 0;
@@ -3987,6 +3994,7 @@ static struct kbox_trap_thread_state *clone_vm_child_thread_setup(
     *cth = *parent_th;
     cth->runtime = child_rt;
     cth->tid = trap_raw_gettid();
+    cth->slot_state = KBOX_TRAP_THREAD_SLOT_BOUND;
     cth->host_fs_base = host_fs;
     cth->guest_fs_base = guest_fs;
     cth->slot_index = idx;
@@ -4033,6 +4041,7 @@ static int clone_vm_child_main(void *arg)
     slot->trap_dispatch_gate_depth = 0;
     slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     slot->trap_alt_stack_busy = 0;
+    slot->trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
     slot->vfork_parent_active = 0;
     slot->vfork_state = KBOX_VFORK_IDLE;
     slot->vfork_parent_mem_fd = -1;
@@ -4225,6 +4234,7 @@ static int64_t clone_vm_trap_vfork(uint64_t child_stack, int small_stack,
     child_slot->trap_dispatch_gate_depth = 0;
     child_slot->trap_dispatch_gate_state = KBOX_TRAP_GATE_UNOWNED;
     child_slot->trap_alt_stack_busy = 0;
+    child_slot->trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
     child_slot->vfork_parent_active = 0;
     child_slot->vfork_state = KBOX_VFORK_IDLE;
 
@@ -5007,9 +5017,11 @@ trap_sigsys_handler(int signo, siginfo_t *info, void *ucontext_ptr)
             while (__atomic_exchange_n(&kt_trap_alt_stack_busy, 1,
                                        __ATOMIC_ACQUIRE))
                 __asm__ volatile("pause");
+            kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_BUSY;
             kbox_trap_call_on_alt_stack(top, trap_sigsys_body, signo,
                                         info, ucontext_ptr);
             __atomic_store_n(&kt_trap_alt_stack_busy, 0, __ATOMIC_RELEASE);
+            kt_trap_alt_stack_state = KBOX_TRAP_HOST_ALTSTACK_FREE;
             return;
         }
     }
