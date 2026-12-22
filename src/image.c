@@ -1704,8 +1704,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                             struct kbox_image_args ca = *args;
                             char cmdbuf[2049];
                             char abuf[32][512];
-                            const char *aptr[32];
-                            uint32_t clen = 0, acnt = 0;
+                            const char *aptr[32] = {0};
+                            uint32_t clen = 0, acnt = 0, acnt_used = 0;
                             size_t off = 0;
                             if (rn >= 4) { memcpy(&clen, buf, 4); off = 4; }
                             if (clen > 2048 || off + clen + 4 > (size_t) rn) clen = 0;
@@ -1716,11 +1716,10 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 uint32_t al = 0; memcpy(&al, buf + off, 4); off += 4;
                                 if (al > 510 || off + al > (size_t) rn) break;
                                 memcpy(abuf[ai], buf + off, al); abuf[ai][al] = 0; off += al;
-                                aptr[ai] = abuf[ai];
+                                aptr[acnt_used++] = abuf[ai];
                             }
                             char wdbuf[512] = "/";
                             char ebuf[32][320];
-                            const char *eptr[32];
                             uint32_t wl = 0, ecnt = 0;
                             if (off + 4 <= (size_t) rn) { memcpy(&wl, buf + off, 4); off += 4; }
                             if (wl > 510 || off + wl > (size_t) rn) wl = 0;
@@ -1731,24 +1730,23 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 uint32_t el = 0; memcpy(&el, buf + off, 4); off += 4;
                                 if (el > 318 || off + el > (size_t) rn) break;
                                 memcpy(ebuf[ei], buf + off, el); ebuf[ei][el] = 0; off += el;
-                                eptr[ei] = ebuf[ei];
                             }
                             uint32_t timeout_ms = 0, req_mode = 0xffffffffu;
                             if (off + 4 <= (size_t) rn) { memcpy(&timeout_ms, buf + off, 4); off += 4; }
                             if (off + 4 <= (size_t) rn) { memcpy(&req_mode, buf + off, 4); off += 4; }
                             char bbuf[KBOX_MAX_BIND_MOUNTS][512];
-                            const char *bptr[KBOX_MAX_BIND_MOUNTS];
-                            uint32_t bcnt = 0;
+                            const char *bptr[KBOX_MAX_BIND_MOUNTS] = {0};
+                            uint32_t bcnt = 0, bcnt_used = 0;
                             if (off + 4 <= (size_t) rn) { memcpy(&bcnt, buf + off, 4); off += 4; }
                             if (bcnt > KBOX_MAX_BIND_MOUNTS) bcnt = KBOX_MAX_BIND_MOUNTS;
                             for (uint32_t bi = 0; bi < bcnt && off + 4 <= (size_t) rn; bi++) {
                                 uint32_t bl = 0; memcpy(&bl, buf + off, 4); off += 4;
                                 if (bl > 510 || off + bl > (size_t) rn) break;
                                 memcpy(bbuf[bi], buf + off, bl); bbuf[bi][bl] = 0; off += bl;
-                                bptr[bi] = bbuf[bi];
+                                bptr[bcnt_used++] = bbuf[bi];
                             }
                             ca.bind_mount_count = 0;
-                            for (uint32_t bi = 0; bi < bcnt; bi++) {
+                            for (uint32_t bi = 0; bi < bcnt_used; bi++) {
                                 ca.bind_mounts[ca.bind_mount_count++] = bptr[bi];
                             }
                             uint32_t nf = args->net ? 1u : 0u;
@@ -1772,8 +1770,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 setenv("KBOX_NET_ISOLATED", "1", 1);
                             }
                             ca.command = cmdbuf;
-                            ca.extra_argc = (int) acnt;
-                            ca.extra_args = acnt ? (const char *const *) aptr : NULL;
+                            ca.extra_argc = (int) acnt_used;
+                            ca.extra_args = acnt_used ? (const char *const *) aptr : NULL;
                             ca.work_dir = wdbuf;
                             if (ecnt > 0) {
                                 clearenv();
@@ -1982,7 +1980,7 @@ int kbox_run_image(const struct kbox_image_args *args)
     const char *fs_type;
     const char *work_dir;
     const char *command;
-    const struct kbox_sysnrs *sysnrs;
+    const struct kbox_sysnrs *sysnrs = NULL;
     enum kbox_syscall_mode probe_mode;
     long ret;
     struct kbox_bind_spec bind_specs[KBOX_MAX_BIND_MOUNTS];

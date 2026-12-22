@@ -1963,6 +1963,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
                                        pid_t pid,
                                        const struct kbox_sysnrs *s)
 {
+    KBOX_FD_WRITE_GUARD;
     if (!r || !r->initialized || !r->slots || r->cap <= 0 ||
         !r->slots[0].table)
         return NULL;

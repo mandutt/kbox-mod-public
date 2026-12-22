@@ -795,6 +795,7 @@ static void handle_batch(rd_t *r) {
     uint32_t timeout_ms = 0, envc = 0, count = 0;
     char **keys = NULL, **vals = NULL;
     int slot = -1;
+    char idbuf[256];
 
     if (rd_str_alloc(r, &batch_id) < 0) goto bad;
     if (rd_str_alloc(r, &cwd) < 0) goto bad;
@@ -807,6 +808,10 @@ static void handle_batch(rd_t *r) {
         if (rd_str_alloc(r, &keys[i]) < 0 || rd_str_alloc(r, &vals[i]) < 0) goto bad;
     }
     if (rd_u32(r, &count) < 0 || count == 0 || count > MAX_BATCH_CMDS) goto bad;
+    if (strlen(batch_id) + 4 > sizeof(idbuf)) {
+        send_error(batch_id, "batch id too long");
+        goto done;
+    }
     for (int i = 0; i < MAX_BATCHES; i++) {
         if (!g_batches[i].used) { slot = i; break; }
     }
@@ -837,7 +842,6 @@ static void handle_batch(rd_t *r) {
             free_batch(slot);
             goto bad;
         }
-        char idbuf[256];
         snprintf(idbuf, sizeof(idbuf), "%s:%u", batch_id, i);
         buf_t p = {0};
         bput_str(&p, idbuf);

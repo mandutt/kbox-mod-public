@@ -285,6 +285,8 @@ static job_t *find_job(const char *id) {
 }
 
 static job_t *add_job(const char *id, int client_idx) {
+    if (!id || strlen(id) >= sizeof(g_jobs[0].id))
+        return NULL;
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!g_jobs[i].active) {
             memset(&g_jobs[i], 0, sizeof(g_jobs[i]));
@@ -734,6 +736,13 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
             char gen[64];
             if (!bid[0]) snprintf(gen, sizeof(gen), "b%u", g_next_id++);
             const char *jid = bid[0] ? bid : gen;
+            if (strlen(jid) >= sizeof(g_jobs[0].id)) {
+                buf_t e = {0};
+                bput_str(&e, jid); bput_str(&e, "job id too long");
+                client_queue_frame(c, CLI_ERROR, e.p, e.len);
+                free_buf(&e);
+                goto bdone;
+            }
             if (find_job(jid)) {
                 buf_t e = {0};
                 bput_str(&e, jid); bput_str(&e, "duplicate batch id");
@@ -749,9 +758,15 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
                 goto bdone;
             }
             int ok = 1;
+            int id_too_long = 0;
             for (uint32_t i = 0; i < count; i++) {
                 char sid[160];
-                snprintf(sid, sizeof(sid), "%s:%u", jid, i);
+                int slen = snprintf(sid, sizeof(sid), "%s:%u", jid, i);
+                if (slen < 0 || (size_t)slen >= sizeof(g_jobs[0].id)) {
+                    ok = 0;
+                    id_too_long = 1;
+                    break;
+                }
                 if (!add_job(sid, ci)) { ok = 0; break; }
             }
             if (!ok) {
@@ -764,7 +779,8 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
                 job_t *pj = find_job(jid);
                 if (pj) remove_job(pj);
                 buf_t e = {0};
-                bput_str(&e, jid); bput_str(&e, "too many jobs");
+                bput_str(&e, jid);
+                bput_str(&e, id_too_long ? "job id too long" : "too many jobs");
                 client_queue_frame(c, CLI_ERROR, e.p, e.len);
                 free_buf(&e);
                 goto bdone;
@@ -795,6 +811,13 @@ bdone:
     char **argv = NULL, **keys = NULL, **vals = NULL;
     int has_stdin = 0;
     if (rd_str(&r, &id) < 0) goto err;
+    if (id[0] && strlen(id) >= sizeof(g_jobs[0].id)) {
+        buf_t e = {0};
+        bput_str(&e, id); bput_str(&e, "job id too long");
+        client_queue_frame(c, CLI_ERROR, e.p, e.len);
+        free_buf(&e);
+        goto done;
+    }
     if (rd_str(&r, &cwd) < 0) goto err;
     if (rd_u32(&r, &timeout) < 0) goto err;
     if (rd_u32(&r, &stdin_len) < 0) goto err;
