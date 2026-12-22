@@ -79,15 +79,12 @@ struct kbox_trap_thread_state {
      * runtime reserves the real per-thread alt stack for its own SIGSYS
      * frames (SA_ONSTACK). */
     stack_t guest_altstack;
-    int guest_altstack_valid;
-    int guest_altstack_on_stack;
     enum kbox_trap_altstack_state guest_altstack_state;
     int pending_self_sig;
     int pending_self_kind;
     pid_t pending_self_tgid;
     pid_t pending_self_tid;
     enum kbox_trap_pending_self_state pending_self_state;
-    int pending_sigmask_apply;
     enum kbox_trap_sigmask_pending_state pending_sigmask_state;
     void *wctx; /* per-thread kbox_supervisor_ctx copy (trap/rewrite MT) */
     void *clear_child_tid; /* guest child_tid pointer (CLONE_CHILD_CLEARTID) */

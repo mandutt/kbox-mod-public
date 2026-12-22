@@ -87,7 +87,6 @@ enum kboxd_client_state {
 
 typedef struct {
     int fd;
-    int active;
     unsigned char *in;
     size_t inlen, incap;
     unsigned char *out;
@@ -130,6 +129,11 @@ static inline void kboxd_proc_transition(enum kboxd_proc_state next) {
     g_proc_state = next;
 }
 
+static inline int client_active(const client_t *c) {
+    return c && c->state != KBOX_CLIENT_FREE &&
+           c->state != KBOX_CLIENT_CLOSING;
+}
+
 static client_t g_clients[MAX_CLIENTS];
 static job_t g_jobs[MAX_JOBS];
 static int g_stop = 0;
@@ -156,7 +160,9 @@ static pid_t g_kbox_pid = -1;
 static int g_kbox_in = -1, g_kbox_out = -1;
 static unsigned char *g_agent_in = NULL;
 static size_t g_agent_inlen = 0, g_agent_incap = 0;
-static int g_ready = 0;
+static inline int kboxd_kbox_ready(void) {
+    return g_proc_state == KBOX_PROC_READY;
+}
 static char g_kernel[128] = "unknown";
 static uint32_t g_agent_pid = 0;
 static unsigned int g_next_id = 1;
@@ -265,11 +271,11 @@ static int rd_str(rd_t *r, char **out) {
 
 /* ---------- client output queue ---------- */
 static int client_has_out(client_t *c) {
-    return c->active && c->outoff < c->outlen;
+    return client_active(c) && c->outoff < c->outlen;
 }
 
 static void client_queue_frame(client_t *c, int type, const unsigned char *payload, size_t len) {
-    if (!c || !c->active) return;
+    if (!client_active(c)) return;
     size_t need = 5 + len;
     if (c->outlen + need > c->outcap) {
         /* compact consumed prefix first */
@@ -297,7 +303,7 @@ static void client_queue_frame(client_t *c, int type, const unsigned char *paylo
 }
 
 static void client_flush(client_t *c) {
-    while (c->active && c->outoff < c->outlen) {
+    while (client_active(c) && c->outoff < c->outlen) {
         ssize_t n = send(c->fd, c->out + c->outoff, c->outlen - c->outoff, MSG_NOSIGNAL);
         if (n > 0) {
             c->outoff += (size_t)n;
@@ -306,7 +312,6 @@ static void client_flush(client_t *c) {
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
             return;
         /* connection broken */
-        c->active = 0;
         c->state = KBOX_CLIENT_CLOSING;
         return;
     }
@@ -350,7 +355,7 @@ static void remove_job(job_t *job) {
 
 static void close_client(int idx) {
     client_t *c = &g_clients[idx];
-    if (!c->active && c->fd < 0) return;
+    if (!client_active(c) && c->fd < 0) return;
     c->state = KBOX_CLIENT_CLOSING;
     /* cancel jobs owned by this client */
     for (int i = 0; i < MAX_JOBS; i++) {
@@ -379,7 +384,7 @@ static void close_client(int idx) {
 static void fail_all_clients(const char *err) {
     for (int ci = 0; ci < MAX_CLIENTS; ci++) {
         client_t *c = &g_clients[ci];
-        if (!c->active) continue;
+        if (!client_active(c)) continue;
         for (int ji = 0; ji < MAX_JOBS; ji++) {
             if (g_jobs[ji].state != KBOX_JOB_FREE && g_jobs[ji].client == ci) {
                 char payload[512];
@@ -586,12 +591,11 @@ static int start_kbox(void) {
     fcntl(g_kbox_out, F_SETFL, fcntl(g_kbox_out, F_GETFL) | O_NONBLOCK);
     kboxd_proc_transition(KBOX_PROC_STARTING);
     g_agent_inlen = 0;
-    g_ready = 0;
     g_agent_pid = 0;
     snprintf(g_kernel, sizeof(g_kernel), "unknown");
     /* wait for READY */
     uint64_t deadline = now_ms() + 30000;
-    while (!g_ready && now_ms() < deadline) {
+    while (!kboxd_kbox_ready() && now_ms() < deadline) {
         int st = 0;
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid) { g_kbox_pid = -1; break; }
@@ -635,16 +639,15 @@ static int start_kbox(void) {
                         apid = v;
                     }
                     g_agent_pid = apid;
-                    g_ready = 1;
                     kboxd_proc_transition(KBOX_PROC_READY);
                 }
                 memmove(g_agent_in, g_agent_in + 5 + plen, g_agent_inlen - 5 - plen);
                 g_agent_inlen -= 5 + (size_t)plen;
             }
-            if (g_ready) break;
+            if (kboxd_kbox_ready()) break;
         }
     }
-    if (!g_ready) {
+    if (!kboxd_kbox_ready()) {
         logmsg("kbox agent did not become ready");
         kill(pid, SIGTERM);
         for (int i = 0; i < 50; i++) {
@@ -684,7 +687,6 @@ static void terminate_kbox(void) {
     if (kbox_in >= 0) close(kbox_in);
     if (kbox_out >= 0) close(kbox_out);
     kill_children();
-    g_ready = 0;
     g_heartbeat_state = KBOX_HB_STOPPED;
     kboxd_proc_transition(KBOX_PROC_STOPPED);
 }
@@ -712,7 +714,7 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
     if (type == CLI_PING) {
         buf_t p = {0};
         bput_u32(&p, (uint32_t)getpid());
-        unsigned char rdy = g_ready ? 1 : 0;
+        unsigned char rdy = kboxd_kbox_ready() ? 1 : 0;
         bput(&p, &rdy, 1);
         bput_str(&p, g_kernel);
         client_queue_frame(c, CLI_PONG, p.p, p.len);
@@ -724,7 +726,7 @@ static void handle_client_frame(int ci, int type, const unsigned char *payload, 
         bput_u32(&p, (uint32_t)getpid());
         bput_u32(&p, (uint32_t)(g_kbox_pid > 0 ? g_kbox_pid : 0));
         bput_u32(&p, g_agent_pid);
-        unsigned char rdy = g_ready ? 1 : 0;
+        unsigned char rdy = kboxd_kbox_ready() ? 1 : 0;
         bput(&p, &rdy, 1);
         uint32_t jobs = 0;
         for (int i = 0; i < MAX_JOBS; i++)
@@ -962,7 +964,7 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
             job_t *job = find_job(id);
             if (job) {
                 client_t *c = &g_clients[job->client];
-                if (c->active) client_queue_frame(c, CLI_BATCH_DONE, payload, plen);
+                if (client_active(c)) client_queue_frame(c, CLI_BATCH_DONE, payload, plen);
                 remove_job(job);
             }
             free(id);
@@ -994,7 +996,7 @@ static void route_agent_frame(int type, const unsigned char *payload, size_t ple
                 job->state = KBOX_JOB_RUNNING;
             if (!suppress_started) {
                 client_t *c = &g_clients[job->client];
-                if (c->active) client_queue_frame(c, type, payload, plen);
+                if (client_active(c)) client_queue_frame(c, type, payload, plen);
             }
             if (type == AG_EXIT || type == AG_ERROR) remove_job(job);
         }
@@ -1050,12 +1052,11 @@ static void accept_clients(void) {
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
         int slot = -1;
         for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (!g_clients[i].active) { slot = i; break; }
+            if (g_clients[i].state == KBOX_CLIENT_FREE) { slot = i; break; }
         }
         if (slot < 0) { close(fd); continue; }
         memset(&g_clients[slot], 0, sizeof(g_clients[slot]));
         g_clients[slot].fd = fd;
-        g_clients[slot].active = 1;
         g_clients[slot].state = KBOX_CLIENT_ACCEPTED;
         /* The request is often already queued in the socket buffer.  Read it
          * now instead of waiting for the next poll() iteration. */
@@ -1065,7 +1066,7 @@ static void accept_clients(void) {
 
 static void handle_client_read(int ci) {
     client_t *c = &g_clients[ci];
-    if (c->active && c->state == KBOX_CLIENT_ACCEPTED)
+    if (c->state == KBOX_CLIENT_ACCEPTED)
         c->state = KBOX_CLIENT_READING;
     for (;;) {
         unsigned char tmp[65536];
@@ -1088,7 +1089,7 @@ static void handle_client_read(int ci) {
         close_client(ci);
         return;
     }
-    while (c->active && c->inlen >= 5) {
+    while (client_active(c) && c->inlen >= 5) {
         uint32_t plen = ((uint32_t)c->in[0] << 24) |
                         ((uint32_t)c->in[1] << 16) |
                         ((uint32_t)c->in[2] << 8) | c->in[3];
@@ -1177,10 +1178,10 @@ static int open_listener(void) {
 }
 
 static void shutdown_daemon(void) {
-    if (g_ready) send_agent_shutdown();
+    if (kboxd_kbox_ready()) send_agent_shutdown();
     fail_all_clients("daemon stopping");
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g_clients[i].active) client_flush(&g_clients[i]);
+        if (client_active(&g_clients[i])) client_flush(&g_clients[i]);
     }
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(i);
     terminate_kbox();
@@ -1222,7 +1223,7 @@ int main(void) {
         }
         for (int i = 0; i < MAX_CLIENTS; i++) {
             client_t *c = &g_clients[i];
-            if (!c->active) continue;
+            if (!client_active(c)) continue;
             short ev = POLLIN;
             if (client_has_out(c)) ev |= POLLOUT;
             pfds[nf].fd = c->fd; pfds[nf].events = ev; pfds[nf].revents = 0;
@@ -1241,17 +1242,17 @@ int main(void) {
                 } else if (kinds[k] == 2) {
                     int ci = idxs[k];
                     client_t *c = &g_clients[ci];
-                    if (!c->active) continue;
+                    if (!client_active(c)) continue;
                     if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))
                         handle_client_read(ci);
-                    if (g_clients[ci].active && client_has_out(&g_clients[ci]))
+                    if (client_active(&g_clients[ci]) && client_has_out(&g_clients[ci]))
                         client_flush(&g_clients[ci]);
                 }
             }
         }
         if (g_stop) break;
         for (int i = 0; i < MAX_CLIENTS; i++)
-            if (g_clients[i].active && client_has_out(&g_clients[i]))
+            if (client_active(&g_clients[i]) && client_has_out(&g_clients[i]))
                 client_flush(&g_clients[i]);
         if (g_kbox_pid > 0) {
             int st = 0;
@@ -1262,7 +1263,7 @@ int main(void) {
                 continue;
             }
         }
-        if (g_ready && g_kbox_pid > 0) {
+        if (kboxd_kbox_ready() && g_kbox_pid > 0) {
             uint64_t now = now_ms();
             if (g_hb_interval_ms > 0 && now - g_last_ping >= g_hb_interval_ms) {
                 g_heartbeat_state = KBOX_HB_PING_SENT;

@@ -143,7 +143,6 @@ enum kbox_path_cache_state {
 struct kbox_fd_path_entry {
     long fd;
     struct kbox_guest_path *path;
-    unsigned char resolved; /* canonicalization attempted/succeeded */
     enum kbox_path_cache_state state;
 };
 

@@ -100,8 +100,6 @@ struct kbox_state_slot {
     /* Guest-visible signal virtualization state. */
     struct kbox_guest_sigwrap guest_sigwrap[65];
     stack_t fallback_guest_altstack;
-    int fallback_guest_altstack_valid;
-    int fallback_guest_altstack_on_stack;
     enum kbox_trap_altstack_state fallback_guest_altstack_state;
 
     /* Shared-LKL COW vfork/sync state (kept per process for isolation; the

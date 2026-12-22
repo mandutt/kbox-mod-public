@@ -63,7 +63,7 @@ static void test_state_slot_clone_isolation(void)
     parent->fallback_guest_altstack.ss_sp = (void *) (uintptr_t) 0x12340000;
     parent->fallback_guest_altstack.ss_size = 65536;
     parent->fallback_guest_altstack.ss_flags = 0;
-    parent->fallback_guest_altstack_valid = 1;
+    parent->fallback_guest_altstack_state = KBOX_TRAP_ALTSTACK_INSTALLED;
     parent->guest_sigwrap[10].active = 1;
     parent->guest_sigwrap[10].guest.handler = 0xabcdef;
     parent->guest_sigwrap[10].guest.flags = 0x40000004;
@@ -83,7 +83,7 @@ static void test_state_slot_clone_isolation(void)
     ASSERT_TRUE(child->vfork_parent_active == 1);
     ASSERT_TRUE(child->vfork_parent_mem_fd == 42);
     ASSERT_TRUE(child->opath_hidden_seq == 9001);
-    ASSERT_TRUE(child->fallback_guest_altstack_valid == 1);
+    ASSERT_TRUE(child->fallback_guest_altstack_state == KBOX_TRAP_ALTSTACK_INSTALLED);
     ASSERT_TRUE(child->fallback_guest_altstack.ss_size == 65536);
     ASSERT_TRUE(child->guest_sigwrap[10].active == 1);
     ASSERT_TRUE(child->guest_sigwrap[10].guest.handler == 0xabcdef);

@@ -391,7 +391,7 @@ int kbox_fd_table_guest_path_resolved(const struct kbox_fd_table *t, long fd)
     int idx = fd_path_index(t, fd);
     if (idx < 0 || !t->paths[idx].path)
         return -1;
-    return t->paths[idx].resolved ? 1 : 0;
+    return t->paths[idx].state == KBOX_PATH_CACHE_RESOLVED ? 1 : 0;
 }
 
 void kbox_fd_table_set_guest_path_resolved(struct kbox_fd_table *t, long fd,
@@ -401,7 +401,6 @@ void kbox_fd_table_set_guest_path_resolved(struct kbox_fd_table *t, long fd,
     int idx = fd_path_index(t, fd);
     if (idx < 0 || !t->paths[idx].path)
         return;
-    t->paths[idx].resolved = resolved ? 1 : 0;
     t->paths[idx].state = resolved ? KBOX_PATH_CACHE_RESOLVED
                                    : KBOX_PATH_CACHE_UNRESOLVED;
 }
@@ -416,7 +415,6 @@ static int fd_path_set(struct kbox_fd_table *t,
         if (t->paths[i].fd == fd) {
             guest_path_release(t->paths[i].path);
             t->paths[i].path = gp;
-            t->paths[i].resolved = 0;
             t->paths[i].state = KBOX_PATH_CACHE_UNRESOLVED;
             return 0;
         }
@@ -434,7 +432,6 @@ static int fd_path_set(struct kbox_fd_table *t,
     }
     t->paths[t->path_count].fd = fd;
     t->paths[t->path_count].path = gp;
-    t->paths[t->path_count].resolved = 0;
     t->paths[t->path_count].state = KBOX_PATH_CACHE_UNRESOLVED;
     t->path_count++;
     return 0;
@@ -488,7 +485,7 @@ int kbox_fd_table_copy_guest_path(struct kbox_fd_table *dst, long dst_fd,
     gp = src->paths[src_idx].path;
     guest_path_ref(gp);
     int rc = fd_path_set(dst, dst_fd, gp);
-    if (rc == 0 && src->paths[src_idx].resolved)
+    if (rc == 0 && src->paths[src_idx].state == KBOX_PATH_CACHE_RESOLVED)
         kbox_fd_table_set_guest_path_resolved(dst, dst_fd, 1);
     return rc;
 }
@@ -518,7 +515,6 @@ static void fd_path_replace(struct kbox_fd_table *t,
         return;
     guest_path_release(t->paths[index].path);
     t->paths[index].path = gp;
-    t->paths[index].resolved = 0;
     t->paths[index].state = KBOX_PATH_CACHE_UNRESOLVED;
 }
 
@@ -641,11 +637,9 @@ static void proc_paths_set_resolved(struct kbox_proc_fd_tables *r, int resolved)
                 const char *pp = t->paths[i].path ? t->paths[i].path->path
                                                   : NULL;
                 if (pp && strstr(pp, " (deleted)") != NULL) {
-                    t->paths[i].resolved = 1;
                     t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
                 }
             } else {
-                t->paths[i].resolved = resolved ? 1 : 0;
                 t->paths[i].state = resolved ? KBOX_PATH_CACHE_RESOLVED
                                              : KBOX_PATH_CACHE_UNRESOLVED;
             }
@@ -671,7 +665,6 @@ void kbox_fd_table_rename_path_prefix(struct kbox_fd_table *t,
     if (shared_path_pool()) {
         shared_guest_paths_rename(old_path, new_path);
         for (unsigned i = 0; i < t->path_count; i++) {
-            t->paths[i].resolved = 0;
             t->paths[i].state = KBOX_PATH_CACHE_STALE;
         }
         return;
@@ -733,7 +726,6 @@ void kbox_fd_table_exchange_path_prefixes(struct kbox_fd_table *t,
     if (shared_path_pool()) {
         shared_guest_paths_exchange(path_a, path_b);
         for (unsigned i = 0; i < t->path_count; i++) {
-            t->paths[i].resolved = 0;
             t->paths[i].state = KBOX_PATH_CACHE_STALE;
         }
         return;
@@ -824,7 +816,6 @@ void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
         for (unsigned i = 0; i < t->path_count; i++) {
             const char *pp = t->paths[i].path ? t->paths[i].path->path : NULL;
             if (pp && strstr(pp, " (deleted)") != NULL) {
-                t->paths[i].resolved = 1;
                 t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
             }
         }
@@ -852,7 +843,6 @@ void kbox_fd_table_mark_path_deleted(struct kbox_fd_table *t,
             continue;
         guest_path_release(t->paths[i].path);
         t->paths[i].path = gp;
-        t->paths[i].resolved = 1;
         t->paths[i].state = KBOX_PATH_CACHE_RESOLVED;
     }
 }
@@ -1693,8 +1683,6 @@ int kbox_fd_table_clone(struct kbox_fd_table *dst,
                 guest_path_ref(gp);
                 dst->paths[dst->path_count].fd = src->paths[i].fd;
                 dst->paths[dst->path_count].path = gp;
-                dst->paths[dst->path_count].resolved =
-                                    src->paths[i].resolved;
                                 dst->paths[dst->path_count].state = src->paths[i].state;
                 dst->path_count++;
             }
@@ -2460,7 +2448,7 @@ void kbox_proc_fd_resolve_paths(struct kbox_proc_fd_tables *r,
             const char *p;
             char resolved[4096];
             long fd;
-            if (!pe->path || pe->resolved)
+            if (!pe->path || pe->state == KBOX_PATH_CACHE_RESOLVED)
                 continue;
             p = pe->path->path;
             fd = pe->fd;
