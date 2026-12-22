@@ -383,7 +383,7 @@ struct kbox_supervisor_ctx {
 #define KBOX_EXEC_TMP_MAX 16
     struct kbox_exec_tmp_entry {
         pid_t pid;
-        char path[192];
+        char path[512];
     } exec_tmps[KBOX_EXEC_TMP_MAX];
     unsigned exec_tmp_count;
 

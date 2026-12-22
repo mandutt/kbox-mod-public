@@ -503,8 +503,9 @@ static int handle_request(struct kbox_web_ctx *ctx,
             return send_405(fd), 0;
         if (!web_peer_is_loopback(fd) &&
             !getenv("KBOX_WEB_CONTROL_ALLOW_REMOTE")) {
-            const char *body = "{\"error\":\"forbidden\"}";
-            send_response(fd, 403, "application/json", body, (int) strlen(body));
+            const char *forbidden_body = "{\"error\":\"forbidden\"}";
+            send_response(fd, 403, "application/json", forbidden_body,
+                          (int) strlen(forbidden_body));
             return 0;
         }
 

@@ -1392,7 +1392,7 @@ static int vproc_rewrite_magic_path(struct kbox_supervisor_ctx *ctx,
  * the fd is returned, so the guest never observes the temporary name. */
 #define opath_hidden_seq (kbox_state_slot_get()->opath_hidden_seq)
 
-static int opath_hidden_path(struct kbox_syscall_request *req,
+static int opath_hidden_path(const struct kbox_syscall_request *req,
                              const char *tag,
                              char *buf,
                              size_t cap)
@@ -2657,10 +2657,30 @@ static void vproc_canonical_dest_path(const struct kbox_supervisor_ctx *ctx,
     cp = parent;
     if (vproc_canonicalize_guest_path(ctx, parent, canon, sizeof(canon)))
         cp = canon;
-    if (strcmp(cp, "/") == 0)
-        snprintf(out, cap, "/%s", base);
-    else
-        snprintf(out, cap, "%s/%s", cp, base);
+    if (cap == 0)
+        return;
+    if (strcmp(cp, "/") == 0) {
+        size_t blen = strlen(base);
+        if (blen > cap - 1)
+            blen = cap - 1;
+        out[0] = '/';
+        memcpy(out + 1, base, blen);
+        out[1 + blen] = '\0';
+    } else {
+        size_t clen = strlen(cp);
+        size_t blen = strlen(base);
+        if (clen > cap - 1)
+            clen = cap - 1;
+        memcpy(out, cp, clen);
+        out[clen] = '\0';
+        if (clen + 1 < cap) {
+            out[clen++] = '/';
+            if (blen > cap - 1 - clen)
+                blen = cap - 1 - clen;
+            memcpy(out + clen, base, blen);
+            out[clen + blen] = '\0';
+        }
+    }
 }
 
 static void vproc_rename_state_init(struct kbox_supervisor_ctx *ctx,
@@ -3686,6 +3706,18 @@ static int vproc_resolve_pid_dir(const struct kbox_supervisor_ctx *ctx,
 /* Resolve a relative path against a synthetic /proc directory fd into the
  * guest-visible absolute /proc path. Returns 1 when handled, 0 when normal
  * translation should run, or a negative errno. */
+static int vproc_join_relative(char *out, size_t cap, const char *prefix,
+                               const char *rel)
+{
+    size_t plen = strlen(prefix);
+    size_t rlen = strlen(rel);
+    if (plen + rlen + 1 > cap)
+        return 0;
+    memcpy(out, prefix, plen);
+    memcpy(out + plen, rel, rlen + 1);
+    return 1;
+}
+
 static int vproc_resolve_relative(const struct kbox_supervisor_ctx *ctx,
                                   const struct kbox_syscall_request *req,
                                   size_t dirfd_idx,
@@ -3695,7 +3727,9 @@ static int vproc_resolve_relative(const struct kbox_supervisor_ctx *ctx,
 {
     pid_t pid = kbox_syscall_request_pid(req);
     long raw_dirfd = to_dirfd_arg(kbox_syscall_request_arg(req, dirfd_idx));
-    struct kbox_vproc_dir_state *e = vproc_dir_lookup(ctx, pid, (int) raw_dirfd);
+    struct kbox_vproc_dir_state *e =
+        vproc_dir_lookup((struct kbox_supervisor_ctx *) ctx, pid,
+                         (int) raw_dirfd);
     char rel[KBOX_MAX_PATH];
     int rc;
 
@@ -3722,20 +3756,25 @@ static int vproc_resolve_relative(const struct kbox_supervisor_ctx *ctx,
             snprintf(out, out_cap, "/proc/sys/kernel");
         return 1;
     }
-    if (e->kind == 1)
-        snprintf(out, out_cap, "/proc/%s", rel);
-    else if (e->kind == 2)
-        snprintf(out, out_cap, "/proc/%d/%s", (int) e->target_vpid, rel);
-    else if (e->kind == 3)
-        snprintf(out, out_cap, "/proc/sys/%s", rel);
-    else if (e->kind == 5)
-        snprintf(out, out_cap, "/proc/%d/fd/%s", (int) e->target_vpid, rel);
-    else if (e->kind == 6)
-        snprintf(out, out_cap, "/proc/%d/fdinfo/%s", (int) e->target_vpid,
-                 rel);
-    else
-        snprintf(out, out_cap, "/proc/sys/kernel/%s", rel);
-    return 1;
+    {
+        char prefix[64];
+        if (e->kind == 1)
+            snprintf(prefix, sizeof(prefix), "/proc/");
+        else if (e->kind == 2)
+            snprintf(prefix, sizeof(prefix), "/proc/%d/",
+                     (int) e->target_vpid);
+        else if (e->kind == 3)
+            snprintf(prefix, sizeof(prefix), "/proc/sys/");
+        else if (e->kind == 5)
+            snprintf(prefix, sizeof(prefix), "/proc/%d/fd/",
+                     (int) e->target_vpid);
+        else if (e->kind == 6)
+            snprintf(prefix, sizeof(prefix), "/proc/%d/fdinfo/",
+                     (int) e->target_vpid);
+        else
+            snprintf(prefix, sizeof(prefix), "/proc/sys/kernel/");
+        return vproc_join_relative(out, out_cap, prefix, rel);
+    }
 }
 
 static size_t vproc_add_dirent(struct kbox_vproc_dirent *out,

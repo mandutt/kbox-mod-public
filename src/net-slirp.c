@@ -246,7 +246,7 @@ static void *rx_reader_loop(void *arg)
         }
 
         if (kbox_net_debug_enabled())
-            fprintf(stderr, "NETDBG slirp_rx len=%zu\n", pkt_len);
+            fprintf(stderr, "NETDBG slirp_rx len=%u\n", (unsigned) pkt_len);
 
         /* Enqueue into ring buffer. */
         unsigned head = __atomic_load_n(&rx_head, __ATOMIC_RELAXED);
@@ -255,7 +255,7 @@ static void *rx_reader_loop(void *arg)
         if (rx_queue_state(head, tail) == KBOX_RX_QUEUE_FULL) {
             /* Queue full: drop packet. */
             if (kbox_net_debug_enabled())
-                fprintf(stderr, "NETDBG slirp_rx DROP len=%zu\n", pkt_len);
+                fprintf(stderr, "NETDBG slirp_rx DROP len=%u\n", (unsigned) pkt_len);
             continue;
         }
         rx_queue[head].len = pkt_len;

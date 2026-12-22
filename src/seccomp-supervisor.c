@@ -1149,6 +1149,7 @@ static int supervise_next_timeout(struct kbox_supervisor_ctx *ctx,
     return out;
 
 have_timed_poll:
+    ;
     uint64_t now = supervise_now_ms();
     for (int i = 0; i < KBOX_PENDING_MAX; i++) {
         const struct kbox_pending_request *pe = &ctx->pending_polls[i];
@@ -1473,7 +1474,8 @@ static void mt_queue_push(struct kbox_mt_state *mt,
         mt->qhead = it;
     mt->qtail = it;
     pthread_mutex_unlock(&mt->qlock);
-    (void) write(mt->qevent, &one, sizeof(one));
+    ssize_t wr = write(mt->qevent, &one, sizeof(one));
+    (void) wr;
 }
 
 static struct kbox_mt_item *mt_queue_pop(struct kbox_mt_state *mt)
@@ -1966,7 +1968,8 @@ static int supervise_loop(struct kbox_supervisor_ctx *ctx)
         if (mt.nworkers > 1) {
             struct kbox_mt_item *it;
             uint64_t evc;
-            (void) read(mt.qevent, &evc, sizeof(evc));
+            ssize_t rd = read(mt.qevent, &evc, sizeof(evc));
+            (void) rd;
             it = mt_queue_pop(&mt);
             if (!it)
                 continue;

@@ -1157,7 +1157,7 @@ static int kbox_guard_find_lkl_memfd(uint64_t *dev_out, uint64_t *ino_out)
     struct dirent *e;
     int found = -1;
     while ((e = readdir(d)) != NULL) {
-        char path[128], target[256];
+        char path[512], target[256];
         if (e->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), "/proc/self/fd/%s", e->d_name);
@@ -1193,7 +1193,7 @@ static int kbox_guard_pid_holds(pid_t pid, uint64_t dev, uint64_t ino)
     d = opendir(dirpath);
     if (d) {
         while ((e = readdir(d)) != NULL) {
-            char path[128], target[256];
+            char path[512], target[256];
             if (e->d_name[0] == '.')
                 continue;
             snprintf(path, sizeof(path), "/proc/%d/fd/%s", (int) pid,
@@ -1317,8 +1317,10 @@ __attribute__((noreturn)) static void kbox_shared_keeper_guard(
                                (int) keeper_pid,
                                (unsigned long long) ino, (int) getpid(),
                                (int) parent_pid);
-            if (len > 0)
-                (void) write(fd, buf, (size_t) len);
+            if (len > 0) {
+                ssize_t wr = write(fd, buf, (size_t) len);
+                (void) wr;
+            }
             close(fd);
         }
     }
@@ -1642,7 +1644,7 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
         if (lf >= 0) {
             char lb[160];
             int ln = snprintf(lb, sizeof(lb), "fork_us=%ld status=%d\n", us, st);
-            if (ln > 0) (void) write(lf, lb, (size_t) ln);
+            if (ln > 0) { ssize_t wr = write(lf, lb, (size_t) ln); (void) wr; }
             close(lf);
         }
     }
@@ -1715,7 +1717,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                              * keeper main thread's host task record. */
                             kbox_lkl_shared_child_reset();
 #define KEEPER_REQ_BAD() do { int badrc_ = 125; \
-    (void) write(cfd, &badrc_, sizeof(badrc_)); _exit(125); } while (0)
+    ssize_t wr_ = write(cfd, &badrc_, sizeof(badrc_)); (void) wr_; \
+    _exit(125); } while (0)
                             for (int k = 0; k < 3; k++)
                                 if (sfds[k] >= 0) (void) dup2(sfds[k], k);
                             for (int k = 0; k < 3; k++)
@@ -1781,10 +1784,10 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                             for (uint32_t bi = 0; bi < bcnt_used; bi++) {
                                 ca.bind_mounts[ca.bind_mount_count++] = bptr[bi];
                             }
-                            uint32_t nf = args->net ? 1u : 0u;
+                            uint32_t netf = args->net ? 1u : 0u;
                             if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
-                            memcpy(&nf, buf + off, 4); off += 4;
-                            ca.net = nf ? true : false;
+                            memcpy(&netf, buf + off, 4); off += 4;
+                            ca.net = netf ? true : false;
                             uint32_t idf = 0;
                             if (off + 4 > (size_t) rn) KEEPER_REQ_BAD();
                             memcpy(&idf, buf + off, 4); off += 4;
@@ -1860,8 +1863,8 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                     if ((long) timeout_ms - el < wait_ms) wait_ms = (int)((long) timeout_ms - el);
                                 }
                                 struct pollfd pc = { cfd, POLLHUP | POLLERR, 0 };
-                                int pr = poll(&pc, 1, wait_ms);
-                                if (pr > 0 && (pc.revents & (POLLHUP | POLLERR))) {
+                                int pollrc = poll(&pc, 1, wait_ms);
+                                if (pollrc > 0 && (pc.revents & (POLLHUP | POLLERR))) {
                                     (void) kill(gp, SIGKILL);
                                     gp_killed = 1;
                                     (void) waitpid(gp, &st, 0);
@@ -1893,7 +1896,10 @@ __attribute__((noreturn)) static void kbox_shared_keeper_main(
                                 kbox_lkl_shared_retire_host_task();
                                 kbox_net_slot_release(iso_slot);
                             }
-                            if (!gone) (void) write(cfd, &code, sizeof(code));
+                            if (!gone) {
+                                ssize_t wr = write(cfd, &code, sizeof(code));
+                                (void) wr;
+                            }
                             /* The request guest is reaped: its shared LKL
                              * stack slices are no longer referenced, and this
                              * server child's own slice (recover/retire path)
@@ -1932,7 +1938,8 @@ fail:
         msg.rc = -1;
     msg.err = errno;
     if (boot_fd >= 0) {
-        (void) write(boot_fd, &msg, sizeof(msg));
+        ssize_t wr = write(boot_fd, &msg, sizeof(msg));
+        (void) wr;
         (void) close(boot_fd);
     }
     (void) close(life_fd);
@@ -2175,7 +2182,8 @@ int kbox_run_image(const struct kbox_image_args *args)
                 memcpy(CMSG_DATA(cm), sfds, sizeof(int) * 3);
                 (void) sendmsg(fd, &mh, 0);
                 int st = 0;
-                (void) read(fd, &st, sizeof(st));
+                ssize_t rd = read(fd, &st, sizeof(st));
+                (void) rd;
                 close(fd);
                 return st;
             }
@@ -2431,6 +2439,7 @@ int kbox_run_image(const struct kbox_image_args *args)
     }
 
 keeper_booted:
+    ;
     /* Probe host features.  Rewrite mode skips seccomp-specific probes. */
     double t_boot = kbox_timing_now();
     if (kbox_probe_host_features(probe_mode) < 0)

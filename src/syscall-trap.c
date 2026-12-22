@@ -4703,11 +4703,12 @@ int kbox_syscall_result_to_sigsys(void *ucontext_ptr,
 
     if (dispatch->thread_clone) {
         void *tramp = kbox_syscall_trap_thread_clone_trampoline();
-        uint64_t ret = (uint64_t) uc->uc_mcontext.gregs[REG_RIP];
+        uint64_t guest_rip =
+            (uint64_t) uc->uc_mcontext.gregs[REG_RIP];
 
         if (!tramp)
             return -1;
-        kbox_syscall_trap_thread_arm_trampoline(tramp, ret);
+        kbox_syscall_trap_thread_arm_trampoline(tramp, guest_rip);
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t) tramp;
         /* Leave RAX = original syscall nr so the trampoline executes clone
          * with the guest's exact registers/stack/TLS semantics. */
