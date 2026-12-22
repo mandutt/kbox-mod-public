@@ -73,7 +73,7 @@ make check-unit
 
 ## 남은 한계
 
-- **LKL SMP 미지원** — upstream `arch/lkl`은 단일 CPU/BKL 모델이며, 현재도 단일 CPU LKL + blocking 시 CPU 토큰 양보로 운용합니다. production supervisor worker는 1로 유지합니다.
+- **LKL SMP — 자체 M1 SMP 패치로 제한 지원** — upstream `arch/lkl`은 여전히 `!SMP`이지만 kbox-mod는 Linux 6.18 기반 M1 SMP prototype(약 30개 파일, per-CPU `lkl_cpu`, host-task/resched/IPI/RCU/deadlock 수정 포함)으로 2+ vCPU 부팅을 지원합니다. `KBOX_LKL_SMP=off|auto|require` 및 `KBOX_LKL_NR_CPUS=<N>`으로 제어합니다. 단, full upstream `CONFIG_SMP` 포트는 아니며 1-client 2-thread 실측은 2-vCPU 제약 환경에서 **~1.17–1.26x**로 host placement/shared-LKL contention 영향이 큽니다. production supervisor worker는 1로 유지합니다.
 - **true `CLONE_VM` trap/rewrite child exec 제약** — in-process trap/rewrite의 vfork child exec는 ENOTSUP이며 COW+sync-back fallback을 사용합니다. exec-capable 경로는 supervisor-VM(memfd `execveat` handoff)이 담당합니다. raw `clone(CLONE_VM|CLONE_VFORK)`는 지원하지 않습니다.
 - **검증 범위** — x86_64에서 실검증했으며 aarch64/riscv는 런타임 검증하지 않았습니다.
 - **제약된 proot VPS 경계** — 호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, 일부 ptrace 기능을 쓸 수 없습니다. `PTRACE_SEIZE`가 fallback되면 외부 SIGKILL fork-window 타이밍 한계가 남습니다.
