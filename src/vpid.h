@@ -28,17 +28,29 @@
  * and retries with execveat(tracee_fd, "", argv, envp, AT_EMPTY_PATH). */
 #define KBOX_EXEC_HANDOFF_BASE 0x4b484400L
 
+enum kbox_vpid_entry_state {
+    KBOX_VPID_ENTRY_FREE = 0,
+    KBOX_VPID_ENTRY_ALLOCATED,
+};
+
+enum kbox_vpid_reap_state {
+    KBOX_VPID_REAP_FREE = 0,
+    KBOX_VPID_REAP_CACHED,
+};
+
 struct kbox_vpid_entry {
     pid_t real;
     pid_t vpid;
     pid_t ppid_vpid;
     unsigned long long starttime;
     unsigned char used;
+    enum kbox_vpid_entry_state state;
 };
 
 struct kbox_vpid_reap_entry {
     pid_t real;
     pid_t vpid;
+    enum kbox_vpid_reap_state state;
 };
 
 struct kbox_vpid_table {

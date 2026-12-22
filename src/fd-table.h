@@ -172,8 +172,15 @@ struct kbox_proc_fd_slots {
     unsigned dead_scans; /* preserve_dead grace counter for late ptrace forks */
     enum kbox_proc_fd_slot_state state;
 };
+enum kbox_proc_fd_registry_state {
+    KBOX_PROC_FD_REGISTRY_UNINIT = 0,
+    KBOX_PROC_FD_REGISTRY_INIT,
+    KBOX_PROC_FD_REGISTRY_DESTROYED,
+};
+
 struct kbox_proc_fd_tables {
     int initialized;
+    enum kbox_proc_fd_registry_state registry_state;
     struct kbox_proc_fd_slots *slots;
     int cap;
     int count;

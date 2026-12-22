@@ -162,9 +162,11 @@ static void vpid_reap_cache_clear_real(struct kbox_vpid_table *table, pid_t real
     if (!table || real <= 0)
         return;
     for (int i = 0; i < KBOX_VPID_REAP_CACHE; i++) {
-        if (table->reap_cache[i].real == real)
+        if (table->reap_cache[i].real == real) {
             memset(&table->reap_cache[i], 0,
                    sizeof(table->reap_cache[i]));
+            table->reap_cache[i].state = KBOX_VPID_REAP_FREE;
+        }
     }
 }
 
@@ -180,6 +182,7 @@ static void vpid_reap_cache_put(struct kbox_vpid_table *table,
     idx = table->reap_next++ % KBOX_VPID_REAP_CACHE;
     table->reap_cache[idx].real = real;
     table->reap_cache[idx].vpid = vpid;
+    table->reap_cache[idx].state = KBOX_VPID_REAP_CACHED;
 }
 
 static pid_t vpid_reap_cache_get(const struct kbox_vpid_table *table, pid_t real)
@@ -263,6 +266,7 @@ int vpid_add_locked(struct kbox_vpid_table *table,
         if (table->entries[i].used)
             continue;
         table->entries[i].used = 1;
+        table->entries[i].state = KBOX_VPID_ENTRY_ALLOCATED;
         table->entries[i].real = real;
         table->entries[i].vpid = vpid;
         table->entries[i].ppid_vpid = ppid_vpid;
@@ -336,6 +340,7 @@ int vpid_remove_vpid_locked(struct kbox_vpid_table *table, pid_t vpid)
         return -ENOENT;
     vpid_reap_cache_clear_real(table, table->entries[i].real);
     memset(&table->entries[i], 0, sizeof(table->entries[i]));
+    table->entries[i].state = KBOX_VPID_ENTRY_FREE;
     return 0;
 }
 
@@ -350,6 +355,7 @@ int vpid_remove_real_locked(struct kbox_vpid_table *table, pid_t real)
         return -ENOENT;
     vpid_reap_cache_clear_real(table, real);
     memset(&table->entries[i], 0, sizeof(table->entries[i]));
+    table->entries[i].state = KBOX_VPID_ENTRY_FREE;
     return 0;
 }
 
@@ -367,6 +373,7 @@ pid_t vpid_reap_real_locked(struct kbox_vpid_table *table, pid_t real)
     if (vpid <= 1)
         return vpid;
     memset(&table->entries[i], 0, sizeof(table->entries[i]));
+    table->entries[i].state = KBOX_VPID_ENTRY_FREE;
     vpid_reap_cache_put(table, real, vpid);
     return vpid;
 }

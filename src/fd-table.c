@@ -2098,6 +2098,7 @@ int kbox_proc_fd_init(struct kbox_proc_fd_tables *r,
         return -1;
     }
     r->initialized = 1;
+    r->registry_state = KBOX_PROC_FD_REGISTRY_INIT;
     if (root_table) {
         root_table->tgid = root_real;
         root_table->current_owner = root_real;
@@ -2514,6 +2515,7 @@ void kbox_proc_fd_destroy_all(struct kbox_proc_fd_tables *r,
     r->cap = 0;
     r->count = 0;
     r->initialized = 0;
+    r->registry_state = KBOX_PROC_FD_REGISTRY_DESTROYED;
     for (int i = 0; i < 8; i++)
         proc_cache_clear_slot(r, i);
 }
