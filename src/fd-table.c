@@ -1879,6 +1879,20 @@ static void proc_cache_drop(struct kbox_proc_fd_tables *r, const struct kbox_fd_
     }
 }
 
+static void proc_cache_put(struct kbox_proc_fd_tables *r, pid_t pid,
+                           struct kbox_fd_table *t)
+{
+    for (int i = 0; i < 8; i++) {
+        if (r->cache_pid[i] == pid) {
+            r->cache_table[i] = NULL;
+            r->cache_pid[i] = 0;
+        }
+    }
+    r->cache_pid[r->cache_next] = pid;
+    r->cache_table[r->cache_next] = t;
+    r->cache_next = (r->cache_next + 1) % 8;
+}
+
 static int proc_grow(struct kbox_proc_fd_tables *r, int need)
 {
     int cap = r->cap > 0 ? r->cap : KBOX_PROC_FD_INIT_CAP;
@@ -2052,9 +2066,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     if (tgid == root_real) {
         if (root->current_owner != root_real)
             root->current_owner = root_real;
-        r->cache_pid[r->cache_next] = pid;
-        r->cache_table[r->cache_next] = root;
-        r->cache_next = (r->cache_next + 1) % 8;
+        proc_cache_put(r, pid, root);
         return root;
     }
     int found = proc_find_slot(r, tgid);
@@ -2062,9 +2074,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
         struct kbox_fd_table *t = r->slots[found].table;
         if (t->current_owner != tgid)
             t->current_owner = tgid;
-        r->cache_pid[r->cache_next] = pid;
-        r->cache_table[r->cache_next] = t;
-        r->cache_next = (r->cache_next + 1) % 8;
+        proc_cache_put(r, pid, t);
         return t;
     }
     /* Prune dead process tables periodically. */
@@ -2124,9 +2134,7 @@ struct kbox_fd_table *kbox_proc_fd_for(struct kbox_proc_fd_tables *r,
     r->slots[slot].dead_scans = 0;
     proc_hash_put(r, tgid, slot);
     r->count++;
-    r->cache_pid[r->cache_next] = pid;
-    r->cache_table[r->cache_next] = nt;
-    r->cache_next = (r->cache_next + 1) % 8;
+    proc_cache_put(r, pid, nt);
     return nt;
 }
 
@@ -2210,9 +2218,7 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     r->slots[slot].dead_scans = 0;
     proc_hash_put(r, child_tgid, slot);
     r->count++;
-    r->cache_pid[r->cache_next] = child_pid;
-    r->cache_table[r->cache_next] = nt;
-    r->cache_next = (r->cache_next + 1) % 8;
+    proc_cache_put(r, child_pid, nt);
     return 1;
 }
 
@@ -2236,6 +2242,13 @@ int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
         return 0;
     }
     int cloned = 0;
+    if (r->slots[0].tgid == tgid) {
+        proc_cache_drop(r, r->slots[0].table);
+    } else {
+        int eslot = proc_find_slot(r, tgid);
+        if (eslot >= 0)
+            proc_cache_drop(r, r->slots[eslot].table);
+    }
     for (size_t k = 0; k < n; k++) {
         pid_t child = kids[k];
         pid_t ctgid = kbox_proc_fd_host_tgid(child);

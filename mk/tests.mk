@@ -28,7 +28,9 @@ TEST_SRCS += $(TEST_DIR)/test-rewrite.c \
              $(TEST_DIR)/test-loader-layout.c \
              $(TEST_DIR)/test-loader-launch.c \
              $(TEST_DIR)/test-loader-stack.c \
-             $(TEST_DIR)/test-loader-transfer.c
+             $(TEST_DIR)/test-loader-transfer.c \
+             $(TEST_DIR)/test-kboxd.c \
+             $(TEST_DIR)/test-kbox-agent.c
 endif
 
 # Unit tests link only the pure-computation sources (no LKL)

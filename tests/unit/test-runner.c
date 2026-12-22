@@ -140,6 +140,8 @@ extern void test_loader_launch_init(void);
 extern void test_loader_stack_init(void);
 extern void test_loader_transfer_init(void);
 extern void test_rewrite_init(void);
+extern void test_kboxd_init(void);
+extern void test_kbox_agent_init(void);
 #endif
 
 int main(int argc, char *argv[])
@@ -176,6 +178,8 @@ int main(int argc, char *argv[])
     test_loader_stack_init();
     test_loader_transfer_init();
     test_rewrite_init();
+    test_kboxd_init();
+    test_kbox_agent_init();
 #endif
 
     /* Run all tests */
