@@ -105,6 +105,8 @@ static const unsigned char g_prctl_tramp_code[] = {
 };
 static unsigned long g_app_mask_addr;
 static unsigned long g_all_mask_addr;
+static int g_direct_enabled = 1;
+static const char *g_direct_plan;
 
 #define KBOX_VPID_CACHE 64
 static unsigned long long g_child_cache[KBOX_VPID_CACHE];
@@ -604,6 +606,377 @@ static void native_vfork_redirect(ucontext_t *uc, long nr)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
+/* Direct fork wrapper for patched static-guest fork sites. */
+__attribute__((naked, used)) static void direct_fork_stub(void)
+{
+    __asm__ volatile(
+        "push %rbx\n\t"
+        "push %rdi\n\t"
+        "push %rsi\n\t"
+        "push %rdx\n\t"
+        "push %r10\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "mov $57, %eax\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "test %rax, %rax\n\t"
+        "jle 9f\n\t"
+        "mov %rax, %rbx\n\t"
+        "10:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 10b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 14f\n\t"
+        "11:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424401, %edi\n\t"
+        "xor %esi, %esi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 11b\n\t"
+        "cmp $1, %rax\n\t"
+        "jle 8f\n\t"
+        "push %rax\n\t"
+        "12:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424402, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "mov (%rsp), %rdx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 12b\n\t"
+        "test %rax, %rax\n\t"
+        "jne 13f\n\t"
+        "mov (%rsp), %rax\n\t"
+        "add $8, %rsp\n\t"
+        "jmp 14f\n\t"
+        "13:\n\t"
+        "add $8, %rsp\n\t"
+        "8:\n\t"
+        "mov %rbx, %rax\n\t"
+        "jmp 7f\n\t"
+        "14:\n\t"
+        "mov %rax, %rcx\n\t"
+        "shl $32, %rcx\n\t"
+        "or %rbx, %rcx\n\t"
+        "movabs $0x6a0000000208, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "mov $1, %r9d\n\t"
+        "lock xadd %r9d, (%r11)\n\t"
+        "mov %r9d, %r8d\n\t"
+        "and $63, %r8d\n\t"
+        "shl $3, %r8\n\t"
+        "movabs $0x6a0000000200, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "mov %rcx, (%r11,%r8,1)\n\t"
+        "7:\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "pop %rbx\n\t"
+        "ret\n\t"
+        "9:\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "pop %rbx\n\t"
+        "ret\n\t");
+}
+
+/* Generic __syscall_cp_c direct dispatcher for the 6-byte musl sequence
+ * 4c 8b 4d 10 0f 05.  The near trampoline performs the relocated
+ * mov 0x10(%rbp),%r9 then enters here.  Non-wait4 syscalls execute raw;
+ * wait4 translates the pid, reaps the vpid and returns the vpid. */
+__attribute__((naked, used)) static void direct_cp_stub(void)
+{
+    __asm__ volatile(
+        "push %rbx\n\t"
+        "push %rdi\n\t"
+        "push %rsi\n\t"
+        "push %rdx\n\t"
+        "push %r10\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "cmp $61, %rax\n\t"
+        "jne 1f\n\t"
+        "mov 40(%rsp), %rbx\n\t"
+        "test %rbx, %rbx\n\t"
+        "jle 2f\n\t"
+        "10:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424406, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 10b\n\t"
+        "cmp $1, %rax\n\t"
+        "jle 2f\n\t"
+        "mov %rax, %rbx\n\t"
+        "2:\n\t"
+        "mov %rbx, %rdi\n\t"
+        "mov 32(%rsp), %rsi\n\t"
+        "mov 24(%rsp), %rdx\n\t"
+        "mov 16(%rsp), %r10\n\t"
+        "mov 8(%rsp), %r8\n\t"
+        "mov 0(%rsp), %r9\n\t"
+        "mov $61, %eax\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "test %rax, %rax\n\t"
+        "jle 3f\n\t"
+        "mov %rax, %rbx\n\t"
+        "movabs $0x6a0000000200, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "xor %ecx, %ecx\n\t"
+        "5:\n\t"
+        "movl (%r11,%rcx,8), %edx\n\t"
+        "test %edx, %edx\n\t"
+        "jz 6f\n\t"
+        "cmp %ebx, %edx\n\t"
+        "jne 7f\n\t"
+        "movq $0, (%r11,%rcx,8)\n\t"
+        "7:\n\t"
+        "6:\n\t"
+        "inc %rcx\n\t"
+        "cmp $64, %rcx\n\t"
+        "jne 5b\n\t"
+        "11:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424409, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 11b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 4f\n\t"
+        "12:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 12b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 4f\n\t"
+        "mov %rbx, %rax\n\t"
+        "4:\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "pop %rbx\n\t"
+        "ret\n\t"
+        "3:\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "pop %rbx\n\t"
+        "ret\n\t"
+        "1:\n\t"
+        "add $56, %rsp\n\t"
+        "syscall\n\t"
+        "ret\n\t");
+}
+
+/* Direct replacement for musl __restore_sigs(oldset).  Patching the function
+ * entry to a near jump avoids the rt_sigprocmask SIGSYS trap while executing
+ * the exact same raw syscall from the fixed page. */
+__attribute__((naked, used)) static void direct_restore_stub(void)
+{
+    __asm__ volatile(
+        "mov %rdi, %rsi\n\t"
+        "mov $8, %r10d\n\t"
+        "mov $14, %eax\n\t"
+        "xor %edx, %edx\n\t"
+        "mov $2, %edi\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "ret\n\t");
+}
+
+static int patch_direct_plan(unsigned long phdr_addr, unsigned long phent,
+                              unsigned long phnum, const char *plan)
+{
+    unsigned long page = phdr_addr & ~0xFFFUL;
+    unsigned long ehdr = 0;
+    unsigned long e_phoff;
+    unsigned short e_type;
+    unsigned long bias;
+    const struct kbox_elf64_phdr *ph;
+    unsigned long candidates[6];
+    unsigned long chosen = 0;
+    unsigned char stub[13], cpstub[17], rstub[13];
+    int patched = 0;
+    const char *p;
+
+    if (!plan || !*plan || !phdr_addr || phent < sizeof(struct kbox_elf64_phdr) ||
+        phnum == 0 || phnum > 64)
+        return 0;
+    for (unsigned long a = page; a < phdr_addr; a++) {
+        const volatile unsigned char *q = (const volatile unsigned char *) a;
+        if (q[0] == 0x7f && q[1] == 0x45 && q[2] == 0x4c && q[3] == 0x46) {
+            ehdr = a;
+            break;
+        }
+    }
+    if (!ehdr)
+        return 0;
+    e_type = *(const volatile unsigned short *) (ehdr + 16);
+    e_phoff = *(const volatile unsigned long *) (ehdr + 32);
+    if (ehdr + e_phoff != phdr_addr)
+        return 0;
+    bias = (e_type == 3) ? ehdr : 0;
+    ph = (const struct kbox_elf64_phdr *) phdr_addr;
+    candidates[0] = ehdr + 0x1000000UL;
+    candidates[1] = ehdr + 0x2000000UL;
+    candidates[2] = ehdr + 0x800000UL;
+    candidates[3] = ehdr + 0x400000UL;
+    candidates[4] = ehdr + 0x200000UL;
+    candidates[5] = ehdr + 0x100000UL;
+    for (unsigned i = 0; i < 6 && !chosen; i++) {
+        unsigned long c = candidates[i] & ~0xFFFUL;
+        long m = raw6(SYS_mmap, (long) c, 4096, 7, 0x22 | 0x100000, -1, 0);
+        if (m == (long) c)
+            chosen = c;
+    }
+    if (!chosen)
+        return 0;
+    {
+        unsigned long f = (unsigned long) (uintptr_t) &direct_fork_stub;
+        unsigned long c = (unsigned long) (uintptr_t) &direct_cp_stub;
+        unsigned long r = (unsigned long) (uintptr_t) &direct_restore_stub;
+        stub[0] = 0x49; stub[1] = 0xbb;
+        for (int i = 0; i < 8; i++) stub[2 + i] = (unsigned char) (f >> (8 * i));
+        stub[10] = 0x41; stub[11] = 0xff; stub[12] = 0xe3;
+        copy_bytes((void *) (uintptr_t) chosen, stub, sizeof(stub));
+        cpstub[0] = 0x4c; cpstub[1] = 0x8b; cpstub[2] = 0x4d; cpstub[3] = 0x10;
+        cpstub[4] = 0x49; cpstub[5] = 0xbb;
+        for (int i = 0; i < 8; i++) cpstub[6 + i] = (unsigned char) (c >> (8 * i));
+        cpstub[14] = 0x41; cpstub[15] = 0xff; cpstub[16] = 0xe3;
+        copy_bytes((void *) (uintptr_t) (chosen + 32), cpstub, sizeof(cpstub));
+        rstub[0] = 0x49; rstub[1] = 0xbb;
+        for (int i = 0; i < 8; i++) rstub[2 + i] = (unsigned char) (r >> (8 * i));
+        rstub[10] = 0x41; rstub[11] = 0xff; rstub[12] = 0xe3;
+        copy_bytes((void *) (uintptr_t) (chosen + 64), rstub, sizeof(rstub));
+    }
+    p = plan;
+    while (*p) {
+        char kind = *p;
+        if (p[1] != ':') break;
+        p += 2;
+        unsigned long long av = 0;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            unsigned d = (*p >= '0' && *p <= '9') ? (unsigned) (*p - '0')
+                        : (*p >= 'a' && *p <= 'f') ? (unsigned) (*p - 'a' + 10)
+                        : (unsigned) (*p - 'A' + 10);
+            av = (av << 4) | d;
+            p++;
+        }
+        if (*p == ',' || *p == ';') p++;
+        if (kind != 'F' && kind != 'C' && kind != 'R')
+            continue;
+        unsigned long addr = (unsigned long) av;
+        unsigned long site = bias + addr;
+        unsigned long patch_site = (kind == 'C') ? (site - 4) : site;
+        long rel = (kind == 'F') ? (long) chosen - (long) (site + 5)
+                 : (kind == 'C') ? (long) (chosen + 32) - (long) (patch_site + 5)
+                 : (long) (chosen + 64) - (long) (site + 5);
+        const struct kbox_elf64_phdr *seg = NULL;
+        for (unsigned long i = 0; i < phnum; i++) {
+            if (ph[i].type == 1 && (ph[i].flags & 1) &&
+                patch_site >= bias + ph[i].vaddr &&
+                patch_site + 7 <= bias + ph[i].vaddr + ph[i].filesz) {
+                seg = &ph[i];
+                break;
+            }
+        }
+        if (!seg || rel < -2147483648L || rel > 2147483647L)
+            continue;
+        volatile unsigned char *q = (volatile unsigned char *) patch_site;
+        if (kind == 'F' && !(q[0] == 0xb8 && q[1] == 0x39 && q[2] == 0 &&
+                             q[3] == 0 && q[4] == 0 && q[5] == 0x0f && q[6] == 0x05))
+            continue;
+        if (kind == 'C' && !(q[0] == 0x4c && q[1] == 0x8b && q[2] == 0x4d &&
+                             q[3] == 0x10 && q[4] == 0x0f && q[5] == 0x05))
+            continue;
+        if (kind == 'R') {
+            static const unsigned char pat[27] = {
+                0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x89, 0xfe, 0x41, 0xba,
+                0x08, 0x00, 0x00, 0x00, 0xb8, 0x0e, 0x00, 0x00, 0x00,
+                0x31, 0xd2, 0xbf, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05
+            };
+            int ok = 1;
+            for (int j = 0; j < 27; j++) if (q[j] != pat[j]) { ok = 0; break; }
+            if (!ok) continue;
+        }
+        unsigned long pg = patch_site & ~0xFFFUL;
+        if (raw6(SYS_mprotect, (long) pg, 4096, 7, 0, 0, 0) < 0)
+            continue;
+        q[0] = (kind == 'R') ? 0xe9 : 0xe8;
+        q[1] = (unsigned char) (rel & 0xff);
+        q[2] = (unsigned char) ((rel >> 8) & 0xff);
+        q[3] = (unsigned char) ((rel >> 16) & 0xff);
+        q[4] = (unsigned char) ((rel >> 24) & 0xff);
+        if (kind != 'R') {
+            q[5] = 0x90;
+            if (kind == 'F') q[6] = 0x90;
+        }
+        int prot = 0;
+        if (seg->flags & 4) prot |= 1;
+        if (seg->flags & 2) prot |= 2;
+        if (seg->flags & 1) prot |= 4;
+        (void) raw6(SYS_mprotect, (long) pg, 4096, prot, 0, 0, 0);
+        patched++;
+    }
+    return patched;
+}
+
 static long exec_handoff_retry(long ret, long argv, char **envp)
 {
     if (ret <= -KBOX_EXEC_HANDOFF_BASE &&
@@ -1029,6 +1402,7 @@ __attribute__((used)) void interp_start(unsigned long *sp)
     }
     if (!entry)
         raw6(SYS_exit, 111, 0, 0, 0, 0, 0);
+    char **direct_envp = envp;
     if (envp) {
         for (; *envp; envp++) {
             const char *e = *envp;
@@ -1041,6 +1415,19 @@ __attribute__((used)) void interp_start(unsigned long *sp)
                 g_native_vfork = 1;
                 break;
             }
+        }
+    }
+    if (direct_envp) {
+        char **ep = direct_envp;
+        for (; *ep; ep++) {
+            const char *e = *ep;
+            if (prefix_eq(e, "KBOX_VPID_DIRECT=")) {
+                if (e[17] == '0' || (e[17] == 'o' && e[18] == 'f' &&
+                                      e[19] == 'f'))
+                    g_direct_enabled = 0;
+            }
+            if (prefix_eq(e, "KBOX_VPID_DIRECT_PLAN="))
+                g_direct_plan = e + 22;
         }
     }
 
@@ -1076,6 +1463,8 @@ __attribute__((used)) void interp_start(unsigned long *sp)
             g_app_mask_addr = patch_app_mask(at_phdr, at_phent, at_phnum);
             if (install_handler() == 0)
                 (void) install_vpid_filter();
+            if (g_direct_enabled && g_direct_plan)
+                (void) patch_direct_plan(at_phdr, at_phent, at_phnum, g_direct_plan);
         } else if (m < 0 && m > -4096) {
             /* best effort: no trap filter when the trampoline page cannot be
              * mapped; static binaries then fall back to legacy hybrid PIDs. */

@@ -944,6 +944,90 @@ static int run_trap_launch(const struct kbox_image_args *args,
 
 
 
+struct kbox_vpid_direct_plan_ctx {
+    int fd;
+    char buf[4096];
+    size_t len;
+    int count;
+};
+
+static int kbox_vpid_direct_plan_cb(const struct kbox_rewrite_site *site,
+                                    void *opaque)
+{
+    struct kbox_vpid_direct_plan_ctx *ctx =
+        (struct kbox_vpid_direct_plan_ctx *) opaque;
+    unsigned long vaddr = 0;
+    char kind = 0;
+
+    if (site->width == 7 && site->original[0] == 0xb8 &&
+        site->original[1] == 0x39 && site->original[2] == 0 &&
+        site->original[3] == 0 && site->original[4] == 0 &&
+        site->original[5] == 0x0f && site->original[6] == 0x05) {
+        kind = 'F';
+        vaddr = site->vaddr;
+    } else if (site->width == 5 && site->original[0] == 0xb8 &&
+               site->original[1] == 0x0e && site->original[2] == 0 &&
+               site->original[3] == 0 && site->original[4] == 0 &&
+               site->file_offset >= 0xd) {
+        unsigned char b[27];
+        static const unsigned char pat[27] = {
+            0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x89, 0xfe, 0x41, 0xba,
+            0x08, 0x00, 0x00, 0x00, 0xb8, 0x0e, 0x00, 0x00, 0x00,
+            0x31, 0xd2, 0xbf, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05
+        };
+        if (pread(ctx->fd, b, sizeof(b), (off_t) (site->file_offset - 0xd)) ==
+                (ssize_t) sizeof(b) && memcmp(b, pat, sizeof(b)) == 0) {
+            kind = 'R';
+            vaddr = site->vaddr - 0xd;
+        }
+    } else if (site->width == 2 && site->original[0] == 0x0f &&
+               site->original[1] == 0x05 && site->file_offset >= 4) {
+        unsigned char pre[4];
+        if (pread(ctx->fd, pre, sizeof(pre), (off_t) (site->file_offset - 4)) ==
+                (ssize_t) sizeof(pre) && pre[0] == 0x4c && pre[1] == 0x8b &&
+            pre[2] == 0x4d && pre[3] == 0x10) {
+            kind = 'C';
+            vaddr = site->vaddr;
+        }
+    }
+    if (!kind || ctx->len + 40 >= sizeof(ctx->buf))
+        return 0;
+    int n = snprintf(ctx->buf + ctx->len, sizeof(ctx->buf) - ctx->len,
+                     "%s%c:%llx", ctx->count ? "," : "", kind,
+                     (unsigned long long) vaddr);
+    if (n > 0 && ctx->len + (size_t) n < sizeof(ctx->buf)) {
+        ctx->len += (size_t) n;
+        ctx->count++;
+    }
+    return 0;
+}
+
+static void kbox_vpid_direct_prepare_plan(int exec_memfd, int verbose)
+{
+    struct kbox_vpid_direct_plan_ctx ctx;
+    struct kbox_rewrite_report report;
+
+    const char *vd = getenv("KBOX_VPID_DIRECT");
+    if (exec_memfd < 0 || (vd && (strcmp(vd, "0") == 0 || strcmp(vd, "off") == 0)))
+        return;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&report, 0, sizeof(report));
+    ctx.fd = exec_memfd;
+    if (kbox_rewrite_visit_memfd_sites(exec_memfd, kbox_vpid_direct_plan_cb,
+                                       &ctx, &report) != 0 || ctx.count == 0) {
+        if (verbose)
+            fprintf(stderr, "kbox: vpid direct plan unavailable\n");
+        return;
+    }
+    if (setenv("KBOX_VPID_DIRECT_PLAN", ctx.buf, 1) != 0) {
+        if (verbose)
+            fprintf(stderr, "kbox: vpid direct plan setenv failed\n");
+        return;
+    }
+    if (verbose)
+        fprintf(stderr, "kbox: vpid direct plan %s\n", ctx.buf);
+}
+
 static int kbox_vpid_prepare_root_static(const struct kbox_sysnrs *sysnrs,
                                          int exec_memfd,
                                          int verbose,
@@ -3011,6 +3095,8 @@ keeper_booted:
         int vpid_interp_fd = -1;
         (void) kbox_vpid_prepare_root_static(sysnrs, exec_memfd,
                                              args->verbose, &vpid_interp_fd);
+        if (vpid_interp_fd >= 0)
+            kbox_vpid_direct_prepare_plan(exec_memfd, args->verbose);
         launch_strategy_transition(&launch_strategy,
                                    KBOX_LAUNCH_SELECTED_SUPERVISOR);
         rc = kbox_run_supervisor(
