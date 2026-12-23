@@ -884,8 +884,8 @@ static void ptrace_note_new_child_stop(struct kbox_supervisor_ctx *ctx,
             ctgid = pid;
         ptrace_tid_add(ctx, pid, ctgid);
         if (ctgid == pid)
-            created = kbox_proc_fd_clone_from(KBOX_CTX_PROC_FD(ctx), parent_tgid, pid,
-                                              ctx->sysnrs);
+            created = kbox_proc_fd_clone_from_tgid(KBOX_CTX_PROC_FD(ctx), parent_tgid,
+                                                   pid, ctgid, ctx->sysnrs);
         ptrace_pending_fork_take(ctx, parent_tgid);
         ptrace_child_parent_add(ctx, pid, parent_tgid);
         (void) ptrace_pending_add(ctx->ptrace_resolved_children,
@@ -953,9 +953,13 @@ static int ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
         if (ptgid <= 0)
             ptgid = parent;
     }
-    ctgid = kbox_proc_fd_host_tgid(newpid);
-    if (ctgid <= 0)
-        ctgid = event == PTRACE_EVENT_CLONE ? ptgid : newpid;
+    if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK)
+        ctgid = newpid;
+    else {
+        ctgid = kbox_proc_fd_host_tgid(newpid);
+        if (ctgid <= 0)
+            ctgid = ptgid;
+    }
     ptrace_tid_add(ctx, newpid, ctgid);
     ptrace_child_parent_add(ctx, newpid, ptgid);
     if (ctgid != newpid) {
@@ -965,8 +969,8 @@ static int ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
         (void) ptrace_pending_fork_take(ctx, ptgid);
         return 0;
     }
-    created = kbox_proc_fd_clone_from(KBOX_CTX_PROC_FD(ctx), ptgid, newpid,
-                                      ctx->sysnrs);
+    created = kbox_proc_fd_clone_from_tgid(KBOX_CTX_PROC_FD(ctx), ptgid,
+                                           newpid, ctgid, ctx->sysnrs);
     (void) ptrace_pending_fork_take(ctx, ptgid);
     if (ptrace_debug_enabled())
         fprintf(stderr,

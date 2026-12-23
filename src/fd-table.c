@@ -2213,22 +2213,21 @@ void kbox_proc_fd_set_preserve_dead(struct kbox_proc_fd_tables *r, int on)
  * or reparented between fork and this call.  Returns 1 when a new table was
  * created, 0 when the child already has one or the parent slot is missing.
  */
-int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
-                            pid_t parent_tgid,
-                            pid_t child_pid,
-                            const struct kbox_sysnrs *s)
+int kbox_proc_fd_clone_from_tgid(struct kbox_proc_fd_tables *r,
+                                 pid_t parent_tgid,
+                                 pid_t child_pid,
+                                 pid_t child_tgid,
+                                 const struct kbox_sysnrs *s)
 {
     KBOX_FD_WRITE_GUARD;
     if (!kbox_proc_fd_ready(r) || !r->slots || r->cap <= 0 ||
-        parent_tgid <= 0 || child_pid <= 0 || !r->slots[0].table)
+        parent_tgid <= 0 || child_pid <= 0 || child_tgid <= 0 ||
+        !r->slots[0].table)
         return 0;
     /* Fork paths create child tables through this helper without going
      * through kbox_proc_fd_for(), so prune dead process tables here too. */
     if ((r->next_prune++ % 32) == 0)
         proc_prune(r, s);
-    pid_t child_tgid = kbox_proc_fd_host_tgid(child_pid);
-    if (child_tgid <= 0)
-        child_tgid = child_pid;
     if (r->slots[0].tgid == child_tgid || proc_find_slot(r, child_tgid) >= 0)
         return 0;
     const struct kbox_fd_table *pt = NULL;
@@ -2283,6 +2282,22 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
     r->count++;
     proc_cache_put(r, child_pid, nt);
     return 1;
+}
+
+int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
+                            pid_t parent_tgid,
+                            pid_t child_pid,
+                            const struct kbox_sysnrs *s)
+{
+    pid_t child_tgid;
+
+    if (!kbox_proc_fd_ready(r) || !r->slots || r->cap <= 0 ||
+        parent_tgid <= 0 || child_pid <= 0 || !r->slots[0].table)
+        return 0;
+    child_tgid = kbox_proc_fd_host_tgid(child_pid);
+    if (child_tgid <= 0)
+        child_tgid = child_pid;
+    return kbox_proc_fd_clone_from_tgid(r, parent_tgid, child_pid, child_tgid, s);
 }
 
 /* Called from the supervisor dispatch for exit/exit_group before the process

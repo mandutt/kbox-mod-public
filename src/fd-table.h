@@ -267,6 +267,11 @@ int kbox_proc_fd_clone_from(struct kbox_proc_fd_tables *r,
                             pid_t parent_tgid,
                             pid_t child_pid,
                             const struct kbox_sysnrs *s);
+int kbox_proc_fd_clone_from_tgid(struct kbox_proc_fd_tables *r,
+                                 pid_t parent_tgid,
+                                 pid_t child_pid,
+                                 pid_t child_tgid,
+                                 const struct kbox_sysnrs *s);
 void kbox_proc_fd_set_preserve_dead(struct kbox_proc_fd_tables *r, int on);
 int kbox_proc_fd_preexit(struct kbox_proc_fd_tables *r,
                          pid_t tgid,
