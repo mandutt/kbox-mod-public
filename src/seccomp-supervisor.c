@@ -962,6 +962,13 @@ static int ptrace_handle_fork_event(struct kbox_supervisor_ctx *ctx,
     }
     ptrace_tid_add(ctx, newpid, ctgid);
     ptrace_child_parent_add(ctx, newpid, ptgid);
+    /* Pre-assign the vPID only for fork-like children whose parent will
+     * translate the result through REVERSE.  Native CLONE_VFORK children
+     * return to the parent without a REVERSE round trip (and receive their
+     * real pid), so pre-assigning a vPID there would make waitpid() translate
+     * the result to a different pid and break posix_spawn file-actions. */
+    if (ctgid == newpid && event != PTRACE_EVENT_VFORK)
+        supervise_vpid_note_new_child(newpid, ctx);
     if (ctgid != newpid) {
         if (ptrace_debug_enabled())
             fprintf(stderr, "kbox: ptrace clone thread tid=%d tgid=%d\n",
