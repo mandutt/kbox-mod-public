@@ -483,6 +483,13 @@ static long do_fork_like(long nr, long a1, long a2, long a3, long a4, long a5,
             vpid_cache_add((pid_t) vp, (pid_t) r);
             return vp;
         }
+        /* The current supervisor may have registered the child via
+         * fork-watch already; retry REVERSE before falling back to real pid. */
+        vp = magic(KBOX_PRCTL_VPID_REVERSE, r, 0);
+        if (vp > 1) {
+            vpid_cache_add((pid_t) vp, (pid_t) r);
+            return vp;
+        }
         return r;
     }
     /* In the child, no prctl is needed: the supervisor assigned the vPID and
@@ -529,6 +536,12 @@ static long do_vfork_like(void)
     }
     vp = magic(KBOX_PRCTL_VPID_ALLOC, 0, 0);
     if (vp > 1 && magic(KBOX_PRCTL_VPID_REGISTER, r, vp) == 0) {
+        vpid_cache_add((pid_t) vp, (pid_t) r);
+        return vp;
+    }
+    /* fork-watch may have registered the child already; retry REVERSE. */
+    vp = magic(KBOX_PRCTL_VPID_REVERSE, r, 0);
+    if (vp > 1) {
         vpid_cache_add((pid_t) vp, (pid_t) r);
         return vp;
     }
@@ -671,6 +684,20 @@ __attribute__((naked, used)) static void direct_fork_stub(void)
         "jmp 14f\n\t"
         "13:\n\t"
         "add $8, %rsp\n\t"
+        "15:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 15b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 14f\n\t"
         "8:\n\t"
         "mov %rbx, %rax\n\t"
         "jmp 7f\n\t"

@@ -402,6 +402,22 @@ static int kbox_vpid_is_prctl_option(long option)
            option <= KBOX_PRCTL_VPID_REAP;
 }
 
+/* Test-only fault injection hooks.  They are dormant unless the matching
+ * environment variable is set and are used to exercise EINTR retry and
+ * legacy fallback paths in the vpid interpreter/wrappers. */
+static int kbox_vpid_test_take(const char *name, int *budget)
+{
+    if (*budget < 0) {
+        const char *e = getenv(name);
+        *budget = (e && *e) ? atoi(e) : 0;
+    }
+    if (*budget > 0) {
+        (*budget)--;
+        return 1;
+    }
+    return 0;
+}
+
 static struct kbox_dispatch kbox_vpid_prctl(
     const struct kbox_syscall_request *req,
     struct kbox_supervisor_ctx *ctx,
@@ -426,6 +442,25 @@ static struct kbox_dispatch kbox_vpid_prctl(
     a1 = (pid_t) kbox_syscall_request_arg(req, 1);
     a2 = (pid_t) kbox_syscall_request_arg(req, 2);
     caller_tgid = req_pid;
+
+    {
+        static int test_eintr = -1;
+        static int test_fail_reverse = -1;
+        static int test_fail_reap = -1;
+        /* GET_SELF is issued by interp startup with raw6() (no retry loop),
+         * so do not inject EINTR into it. */
+        if (option != KBOX_PRCTL_VPID_GET_SELF &&
+            kbox_vpid_test_take("KBOX_TEST_VPID_EINTR", &test_eintr))
+            return kbox_dispatch_errno(EINTR);
+        if (option == KBOX_PRCTL_VPID_REVERSE &&
+            kbox_vpid_test_take("KBOX_TEST_VPID_FAIL_REVERSE",
+                                &test_fail_reverse))
+            return kbox_dispatch_errno(ENOSYS);
+        if (option == KBOX_PRCTL_VPID_REAP &&
+            kbox_vpid_test_take("KBOX_TEST_VPID_FAIL_REAP",
+                                &test_fail_reap))
+            return kbox_dispatch_errno(EINVAL);
+    }
 
     switch (option) {
     case KBOX_PRCTL_VPID_ALLOC:
