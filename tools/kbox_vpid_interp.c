@@ -722,6 +722,8 @@ __attribute__((naked, used)) static void direct_cp_stub(void)
         "push %r10\n\t"
         "push %r8\n\t"
         "push %r9\n\t"
+        "cmp $247, %rax\n\t"
+        "je 30f\n\t"
         "cmp $61, %rax\n\t"
         "jne 1f\n\t"
         "mov 40(%rsp), %rbx\n\t"
@@ -755,6 +757,34 @@ __attribute__((naked, used)) static void direct_cp_stub(void)
         "test %rax, %rax\n\t"
         "jle 3f\n\t"
         "mov %rax, %rbx\n\t"
+        "test %rsi, %rsi\n\t"
+        "jz 20f\n\t"
+        "mov (%rsi), %edx\n\t"
+        "mov %edx, %ecx\n\t"
+        "and $0x7f, %ecx\n\t"
+        "cmp $0x7f, %ecx\n\t"
+        "je 21f\n\t"
+        "cmp $0xffff, %edx\n\t"
+        "je 21f\n\t"
+        "jmp 20f\n\t"
+        "21:\n\t"
+        "22:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 22b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 4f\n\t"
+        "mov %rbx, %rax\n\t"
+        "jmp 4f\n\t"
+        "20:\n\t"
         "movabs $0x6a0000000200, %r11\n\t"
         "mov (%r11), %r11\n\t"
         "xor %ecx, %ecx\n\t"
@@ -809,6 +839,114 @@ __attribute__((naked, used)) static void direct_cp_stub(void)
         "pop %rbx\n\t"
         "ret\n\t"
         "3:\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "pop %rbx\n\t"
+        "ret\n\t"
+        "30:\n\t"
+        "mov 40(%rsp), %eax\n\t"
+        "mov 32(%rsp), %rbx\n\t"
+        "cmp $1, %eax\n\t"
+        "jne 31f\n\t"
+        "test %rbx, %rbx\n\t"
+        "jle 31f\n\t"
+        "32:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424406, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 32b\n\t"
+        "cmp $1, %rax\n\t"
+        "jle 31f\n\t"
+        "mov %rax, %rbx\n\t"
+        "31:\n\t"
+        "mov 40(%rsp), %rdi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "mov 24(%rsp), %rdx\n\t"
+        "mov 16(%rsp), %r10\n\t"
+        "mov 8(%rsp), %r8\n\t"
+        "mov 0(%rsp), %r9\n\t"
+        "mov $247, %eax\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "test %rax, %rax\n\t"
+        "jne 38f\n\t"
+        "mov 24(%rsp), %rdx\n\t"
+        "test %rdx, %rdx\n\t"
+        "jz 39f\n\t"
+        "mov 16(%rdx), %edi\n\t"
+        "test %edi, %edi\n\t"
+        "jle 39f\n\t"
+        "mov %edi, %ebx\n\t"
+        "mov 8(%rdx), %ecx\n\t"
+        "cmp $5, %ecx\n\t"
+        "je 36f\n\t"
+        "cmp $6, %ecx\n\t"
+        "je 36f\n\t"
+        "mov 16(%rsp), %ecx\n\t"
+        "test $0x01000000, %ecx\n\t"
+        "jne 36f\n\t"
+        "movabs $0x6a0000000200, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "xor %ecx, %ecx\n\t"
+        "50:\n\t"
+        "movl (%r11,%rcx,8), %edx\n\t"
+        "test %edx, %edx\n\t"
+        "jz 51f\n\t"
+        "cmp %ebx, %edx\n\t"
+        "jne 52f\n\t"
+        "movq $0, (%r11,%rcx,8)\n\t"
+        "52:\n\t"
+        "51:\n\t"
+        "inc %rcx\n\t"
+        "cmp $64, %rcx\n\t"
+        "jne 50b\n\t"
+        "34:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424409, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 34b\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 37f\n\t"
+        "36:\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "mov %rbx, %rsi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $-4, %rax\n\t"
+        "je 36b\n\t"
+        "cmp $1, %rax\n\t"
+        "jle 39f\n\t"
+        "37:\n\t"
+        "mov 24(%rsp), %rdx\n\t"
+        "mov %eax, 16(%rdx)\n\t"
+        "39:\n\t"
+        "xor %eax, %eax\n\t"
+        "jmp 40f\n\t"
+        "38:\n\t"
+        "40:\n\t"
         "pop %r9\n\t"
         "pop %r8\n\t"
         "pop %r10\n\t"
@@ -1069,9 +1207,21 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
         long real_pid = translate_vpid(a1);
         ret = g_tramp(SYS_wait4, real_pid, a2, a3, a4, 0, 0);
         if (ret > 0) {
-            long vp = reap_vpid(ret);
-            if (vp > 0)
-                ret = vp;
+            int wstatus = 0;
+            int stopped = 0;
+            if (a2) {
+                wstatus = *(const int *) (uintptr_t) a2;
+                stopped = ((wstatus & 0xff) == 0x7f) || wstatus == 0xffff;
+            }
+            if (stopped) {
+                long vp = reverse_real(ret);
+                if (vp > 1)
+                    ret = vp;
+            } else {
+                long vp = reap_vpid(ret);
+                if (vp > 0)
+                    ret = vp;
+            }
         }
         break;
     }
@@ -1084,8 +1234,11 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx)
         if (ret == 0 && a3 != 0) {
             siginfo_t *si = (siginfo_t *) (uintptr_t) a3;
             if (si->si_pid > 0) {
-                long vp = (a4 & WNOWAIT) ? reverse_real(si->si_pid)
-                                         : reap_vpid(si->si_pid);
+                /* CLD_STOPPED=5, CLD_CONTINUED=6: keep the vpid mapping. */
+                int stopped = (si->si_code == 5 || si->si_code == 6);
+                long vp = ((a4 & WNOWAIT) || stopped)
+                              ? reverse_real(si->si_pid)
+                              : reap_vpid(si->si_pid);
                 if (vp > 0)
                     si->si_pid = (pid_t) vp;
             }

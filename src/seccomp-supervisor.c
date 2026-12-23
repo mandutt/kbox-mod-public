@@ -626,6 +626,41 @@ static void ptrace_resume(pid_t pid, int sig)
                 strerror(errno));
 }
 
+static int ptrace_pending_contains(const pid_t *arr, int count, pid_t pid)
+{
+    for (int i = 0; i < count; i++)
+        if (arr[i] == pid)
+            return 1;
+    return 0;
+}
+
+static int ptrace_is_new_child_stop(struct kbox_supervisor_ctx *ctx, pid_t pid)
+{
+    if (!ctx || pid <= 0)
+        return 0;
+    if (ptrace_tid_index(ctx, pid) < 0)
+        return 1;
+    if (ptrace_pending_contains(ctx->ptrace_pending_children,
+                                ctx->ptrace_pending_child_count, pid))
+        return 1;
+    if (ptrace_pending_contains(ctx->ptrace_pending_stops,
+                                ctx->ptrace_pending_stop_count, pid))
+        return 1;
+    return 0;
+}
+
+static void ptrace_listen(pid_t pid)
+{
+#ifdef PTRACE_LISTEN
+    if (ptrace(PTRACE_LISTEN, pid, 0, 0) < 0 && errno != ESRCH &&
+        ptrace_debug_enabled())
+        fprintf(stderr, "kbox: PTRACE_LISTEN(%d): %s\n", (int) pid,
+                strerror(errno));
+#else
+    ptrace_resume(pid, 0);
+#endif
+}
+
 static int ptrace_pending_find(const pid_t *arr, unsigned n, pid_t pid)
 {
     for (unsigned i = 0; i < n; i++) {
@@ -1054,15 +1089,30 @@ static int supervise_reap_children_ptrace(struct kbox_supervisor_ctx *ctx,
             continue;
         }
         if (event == PTRACE_EVENT_STOP) {
-            if (w != ctx->child_pid)
-                ptrace_note_new_child_stop(ctx, w);
-            else
+            if (w == ctx->child_pid) {
                 ptrace_resume(w, 0);
+            } else if (ptrace_is_new_child_stop(ctx, w)) {
+                ptrace_note_new_child_stop(ctx, w);
+            } else if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN ||
+                       sig == SIGTTOU) {
+                /* Job-control group-stop of an already known child: keep it
+                 * group-stopped via LISTEN so its parent can observe
+                 * WUNTRACED/WCONTINUED; SIGCONT resumes it. */
+                ptrace_listen(w);
+            } else {
+                /* LISTEN wake (e.g. SIGCONT): let tracee continue. */
+                ptrace_resume(w, 0);
+            }
             continue;
         }
         if (sig == SIGSTOP && w != ctx->child_pid) {
-            /* Initial stop of a newly auto-attached child. */
-            ptrace_note_new_child_stop(ctx, w);
+            if (ptrace_is_new_child_stop(ctx, w)) {
+                /* Initial stop of a newly auto-attached child. */
+                ptrace_note_new_child_stop(ctx, w);
+            } else {
+                /* Deliver SIGSTOP so tracee enters job-control group-stop. */
+                ptrace_resume(w, SIGSTOP);
+            }
             continue;
         }
         if (sig == SIGTRAP) {
