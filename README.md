@@ -80,7 +80,7 @@ make check-unit
 - **제약된 proot VPS 경계** — 호스트 user/pid namespace, proc connector, eBPF, cgroup2 쓰기, 일부 ptrace 기능을 쓸 수 없습니다. `PTRACE_SEIZE`가 fallback되면 외부 SIGKILL fork-window 타이밍 한계가 남습니다.
 - **커널 5.19 미만** — `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`가 없어 `NEW_LISTENER`로 fallback하며, supervisor self-signal/`raise` EINTR 한계가 남습니다.
 - **vPID 상한** — vPID table 상한은 4096이며 제약된 proot VPS cgroup `pids.max=4096`과 동일합니다.
-- **rewrite-direct vpid 지원 범위** — static x86_64 musl guest의 `fork`/`wait4`/`waitid`/`__restore_sigs`만 direct wrapper로 처리합니다. glibc static, PIE `clone`, `exec` direct 경로는 아직 미지원이며 기존 SIGSYS trap fallback으로 동작합니다. `KBOX_VPID_DIRECT=0|off`로 전체 direct 경로를 끌 수 있습니다.
+- **rewrite-direct vpid 지원 범위** — static x86_64 musl guest의 `fork`/`wait4`/`waitid`/`__restore_sigs`만 direct wrapper로 처리합니다. glibc static, PIE `clone`, `exec` direct 경로는 아직 미지원이며 기존 SIGSYS trap fallback으로 동작합니다. static PIE musl 실행은 interp가 guest `AT_BASE`를 0으로 보정해 self-relocation을 허용하므로 지원합니다. `KBOX_VPID_DIRECT=0|off`로 전체 direct 경로를 끌 수 있습니다.
 - **장기 soak** — 1800초 soak는 통과했지만 1시간 이상 ultra-long soak는 별도 검증 항목입니다.
 - **격리 경계** — trap/rewrite는 같은 mm에서 동작하는 in-process 모델이라 적대적 guest의 host mm 변조까지 격리하지 않습니다. 강한 격리는 seccomp supervisor가 담당합니다.
 - **통합 전용 검증** — LKL-dependent 경로(MT worker thread loop, shared journal/proc-FD가 활성인 dispatch, net slot recovery ioctl)는 integration suite로 검증하며, unit 테스트는 추출된 pure helper까지만 직접 커버합니다.

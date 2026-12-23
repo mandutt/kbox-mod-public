@@ -1552,6 +1552,8 @@ __attribute__((used)) void interp_start(unsigned long *sp)
             at_phent = av->val;
         else if (av->type == 5) /* AT_PHNUM */
             at_phnum = av->val;
+        else if (av->type == 7) /* AT_BASE */
+            av->val = 0; /* static PIE startup self-relocates only when 0 */
     }
     if (!entry)
         raw6(SYS_exit, 111, 0, 0, 0, 0, 0);
