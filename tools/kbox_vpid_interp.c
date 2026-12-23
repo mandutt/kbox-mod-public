@@ -95,6 +95,14 @@ static const unsigned char g_native_tramp_code[] = {
 };
 #define KBOX_VPID_NATIVE_TRAMP_OFF 0x100UL
 #define KBOX_VPID_NATIVE_TRAMP_TARGET (KBOX_VPID_TRAMP_ADDR + KBOX_VPID_NATIVE_TRAMP_OFF + 8UL)
+#define KBOX_VPID_NATIVE_TRAMP_NEXT (KBOX_VPID_TRAMP_ADDR + KBOX_VPID_NATIVE_TRAMP_OFF + 16UL)
+#define KBOX_VPID_CACHE_BASE_SLOT (KBOX_VPID_TRAMP_ADDR + 0x200UL)
+#define KBOX_VPID_CACHE_NEXT_SLOT (KBOX_VPID_TRAMP_ADDR + 0x208UL)
+#define KBOX_VPID_PRCTL_TRAMP_OFF 0x120UL
+static const unsigned char g_prctl_tramp_code[] = {
+    0x0f, 0x05,                   /* syscall */
+    0xc3,                         /* ret */
+};
 static unsigned long g_app_mask_addr;
 static unsigned long g_all_mask_addr;
 
@@ -525,10 +533,71 @@ static long do_vfork_like(void)
     return r;
 }
 
+/* Native CLONE_VFORK returns the real child pid to the parent without
+ * going through do_fork_like().  Translate that return value to the vpid
+ * assigned by the supervisor, and populate the same child cache used by
+ * do_fork_like(), before jumping back to the guest's return RIP.  The child
+ * (rax == 0) and error paths only read the fixed page and never touch the
+ * shared stack, which keeps real vfork() stack sharing safe. */
+__attribute__((naked, used)) static void native_vfork_return_stub(void)
+{
+    __asm__ volatile(
+        "test %rax, %rax\n\t"
+        "jle 1f\n\t"
+        "push %rdi\n\t"
+        "push %rsi\n\t"
+        "push %rdx\n\t"
+        "push %r10\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "push %rax\n\t"
+        "mov %rax, %rsi\n\t"
+        "mov $157, %eax\n\t"
+        "mov $0x4b424407, %edi\n\t"
+        "xor %edx, %edx\n\t"
+        "xor %r10d, %r10d\n\t"
+        "xor %r8d, %r8d\n\t"
+        "xor %r9d, %r9d\n\t"
+        "movabs $0x6a0000000120, %r11\n\t"
+        "call *%r11\n\t"
+        "cmp $1, %rax\n\t"
+        "jg 2f\n\t"
+        "mov (%rsp), %rax\n\t"
+        "jmp 3f\n\t"
+        "2:\n\t"
+        "mov (%rsp), %edx\n\t"
+        "mov %rax, %rcx\n\t"
+        "shl $32, %rcx\n\t"
+        "or %rdx, %rcx\n\t"
+        "movabs $0x6a0000000208, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "mov $1, %r9d\n\t"
+        "lock xadd %r9d, (%r11)\n\t"
+        "mov %r9d, %r8d\n\t"
+        "and $63, %r8d\n\t"
+        "shl $3, %r8\n\t"
+        "movabs $0x6a0000000200, %r11\n\t"
+        "mov (%r11), %r11\n\t"
+        "mov %rcx, (%r11,%r8,1)\n\t"
+        "3:\n\t"
+        "add $8, %rsp\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %r10\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "1:\n\t"
+        "movabs $0x6a0000000110, %r11\n\t"
+        "jmp *(%r11)\n\t");
+}
+
 static void native_vfork_redirect(ucontext_t *uc, long nr)
 {
     unsigned long next = (unsigned long) uc->uc_mcontext.gregs[REG_RIP];
-    *(volatile unsigned long *) (uintptr_t) KBOX_VPID_NATIVE_TRAMP_TARGET = next;
+    *(volatile unsigned long *) (uintptr_t) KBOX_VPID_NATIVE_TRAMP_TARGET =
+        (unsigned long) (uintptr_t) &native_vfork_return_stub;
+    *(volatile unsigned long *) (uintptr_t) KBOX_VPID_NATIVE_TRAMP_NEXT = next;
     uc->uc_mcontext.gregs[REG_RAX] = nr;
     uc->uc_mcontext.gregs[REG_RIP] =
         (greg_t) (KBOX_VPID_TRAMP_ADDR + KBOX_VPID_NATIVE_TRAMP_OFF);
@@ -991,6 +1060,13 @@ __attribute__((used)) void interp_start(unsigned long *sp)
             copy_bytes((void *) (uintptr_t) (KBOX_VPID_TRAMP_ADDR +
                                              KBOX_VPID_NATIVE_TRAMP_OFF),
                        g_native_tramp_code, sizeof(g_native_tramp_code));
+            copy_bytes((void *) (uintptr_t) (KBOX_VPID_TRAMP_ADDR +
+                                             KBOX_VPID_PRCTL_TRAMP_OFF),
+                       g_prctl_tramp_code, sizeof(g_prctl_tramp_code));
+            *(volatile unsigned long *) (uintptr_t) KBOX_VPID_CACHE_BASE_SLOT =
+                (unsigned long) (uintptr_t) g_child_cache;
+            *(volatile unsigned long *) (uintptr_t) KBOX_VPID_CACHE_NEXT_SLOT =
+                (unsigned long) (uintptr_t) &g_child_cache_next;
             g_tramp = (kbox_tramp_fn) (uintptr_t) KBOX_VPID_TRAMP_ADDR;
             g_vpid_active = 1;
             /* Use the fixed trampoline page so an inherited filter from a
