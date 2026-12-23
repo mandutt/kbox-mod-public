@@ -78,7 +78,7 @@ GUEST_DIR    = tests/guest
 GUEST_SRCS   = $(wildcard $(GUEST_DIR)/*-test.c)
 GUEST_BINS   = $(GUEST_SRCS:.c=)
 # Guest test binaries and guest-side helpers target musl static when available
-# (the proot sandbox rootfs uses musl; glibc-static binaries hide compatibility issues
+# (the Altare rootfs uses musl; glibc-static binaries hide compatibility issues
 # and are ~20x larger). Fall back to the host compiler when musl-gcc is absent.
 GUEST_CC     := $(shell command -v musl-gcc 2>/dev/null || true)
 ifeq ($(GUEST_CC),)
@@ -130,6 +130,10 @@ check-stress: $(TARGET) stress-bins $(ROOTFS)
 # They must be statically linked and cannot use sanitizers.
 
 guest-bins: $(GUEST_BINS) $(GUEST_HELPERS)
+
+$(GUEST_DIR)/pie-relro-test: $(GUEST_DIR)/pie-relro-test.c
+	@echo "  CC      $<"
+	$(Q)$(GUEST_CC) -std=gnu11 -Wall -Wextra -O2 -static-pie -o $@ $<
 
 $(GUEST_DIR)/%-test: $(GUEST_DIR)/%-test.c
 	@echo "  CC      $<"

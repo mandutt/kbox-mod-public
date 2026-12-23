@@ -128,6 +128,69 @@ static int make_test_elf(int fd, int props)
     return 0;
 }
 
+static int make_test_elf_pie_phdr_reloc(int fd)
+{
+    struct test_ehdr eh;
+    struct test_phdr ph[3];
+    unsigned char zeros[0x300];
+
+    memset(&eh, 0, sizeof(eh));
+    memcpy(eh.ident, "\177ELF", 4);
+    eh.ident[4] = 2;
+    eh.ident[5] = 1;
+    eh.type = 3; /* ET_DYN / static PIE */
+    eh.machine = 62;
+    eh.version = 1;
+    eh.entry = 0x1000;
+    eh.ehsize = sizeof(eh);
+    eh.phentsize = sizeof(struct test_phdr);
+    eh.phnum = 3;
+    eh.phoff = sizeof(eh);
+    memset(ph, 0, sizeof(ph));
+    ph[0].type = 1; /* PT_LOAD, first R segment with slack */
+    ph[0].flags = 4;
+    ph[0].filesz = 0x100;
+    ph[0].memsz = 0x100;
+    ph[1].type = 0x6474e552U; /* PT_GNU_RELRO */
+    ph[1].flags = 4;
+    ph[2].type = 2; /* PT_DYNAMIC */
+    ph[2].flags = 6;
+    memset(zeros, 0, sizeof(zeros));
+    if (write_all(fd, &eh, sizeof(eh)) < 0 ||
+        write_all(fd, ph, sizeof(ph)) < 0 ||
+        write_all(fd, zeros, sizeof(zeros)) < 0)
+        return -1;
+    return 0;
+}
+
+static void test_vpid_elf_preserves_relro(void)
+{
+    int fd = memfd_create("vpid-pie-relro", 0);
+    struct test_ehdr eh;
+    struct test_phdr ph[4];
+    int has_interp = 0, has_relro = 0;
+
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(make_test_elf_pie_phdr_reloc(fd), 0);
+    ASSERT_EQ(kbox_vpid_elf_add_interp(fd, "/usr/lib/libkbox_vpid_interp"), 0);
+    ASSERT_EQ(pread(fd, &eh, sizeof(eh), 0), (ssize_t) sizeof(eh));
+    ASSERT_EQ(eh.type, 3);
+    ASSERT_EQ(eh.phnum, 4);
+    ASSERT_TRUE(eh.phoff != sizeof(eh)); /* table relocated to slack */
+    ASSERT_EQ(pread(fd, ph, sizeof(ph), (off_t) eh.phoff),
+              (ssize_t) sizeof(ph));
+    for (int i = 0; i < 4; i++) {
+        if (ph[i].type == 3)
+            has_interp++;
+        if (ph[i].type == 0x6474e552U)
+            has_relro++;
+    }
+    ASSERT_EQ(has_interp, 1);
+    ASSERT_EQ(has_relro, 1);
+    ASSERT_EQ(kbox_vpid_elf_has_interp(fd), 1);
+    close(fd);
+}
+
 static void test_vpid_elf_interp(void)
 {
     int fd = memfd_create("vpid-test-elf", 0);
@@ -207,5 +270,6 @@ void test_vpid_init(void)
     TEST_REGISTER(test_vpid_table_root);
     TEST_REGISTER(test_vpid_reap);
     TEST_REGISTER(test_vpid_elf_interp);
+    TEST_REGISTER(test_vpid_elf_preserves_relro);
     TEST_REGISTER(test_vpid_capacity);
 }
