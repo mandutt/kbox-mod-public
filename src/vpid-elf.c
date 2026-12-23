@@ -145,6 +145,80 @@ int kbox_vpid_elf_add_interp(int fd, const char *path)
         if (ph[i].type == PT_INTERP)
             return 0; /* already dynamically linked */
     }
+    if (fstat(fd, &st) != 0)
+        return -errno;
+    plen = strlen(path) + 1;
+    path_off = st.st_size;
+
+    /* Prefer relocating the program header table into slack space inside
+     * the first read-only LOAD segment.  This adds PT_INTERP without
+     * sacrificing PT_GNU_RELRO (important for static PIE / RELRO). */
+    if (eh.phnum < 64 && eh.phentsize == sizeof(struct elf64_phdr)) {
+        uint64_t table_bytes =
+            ((uint64_t) eh.phnum + 1) * sizeof(struct elf64_phdr);
+        int first_load = -1;
+        for (unsigned i = 0; i < eh.phnum; i++) {
+            if (ph[i].type == PT_LOAD && ph[i].offset == 0 &&
+                (ph[i].flags & 4) != 0) {
+                first_load = (int) i;
+                break;
+            }
+        }
+        if (first_load >= 0) {
+            uint64_t old_filesz = ph[first_load].filesz;
+            uint64_t new_phoff = (old_filesz + 7) & ~7ULL;
+            uint64_t page_end = (old_filesz + 4095) & ~4095ULL;
+            if (new_phoff + table_bytes <= page_end) {
+                unsigned char gap[4096];
+                int zero = 1;
+                rc = read_full_at(fd, gap, (size_t) table_bytes,
+                                  (off_t) new_phoff);
+                if (rc == 0) {
+                    for (uint64_t z = 0; z < table_bytes; z++) {
+                        if (gap[z] != 0) {
+                            zero = 0;
+                            break;
+                        }
+                    }
+                } else {
+                    zero = 0;
+                }
+                if (zero) {
+                    struct elf64_phdr newph[64];
+                    struct elf64_ehdr neh = eh;
+                    uint64_t new_end = new_phoff + table_bytes;
+                    rc = write_full_at(fd, path, plen, path_off);
+                    if (rc < 0)
+                        return rc;
+                    for (unsigned i = 0; i < eh.phnum; i++)
+                        newph[i] = ph[i];
+                    memset(&newph[eh.phnum], 0,
+                           sizeof(newph[eh.phnum]));
+                    newph[eh.phnum].type = PT_INTERP;
+                    newph[eh.phnum].flags = 4; /* PF_R */
+                    newph[eh.phnum].offset = (uint64_t) path_off;
+                    newph[eh.phnum].filesz = plen;
+                    newph[eh.phnum].memsz = plen;
+                    newph[eh.phnum].align = 1;
+                    if (newph[first_load].filesz < new_end)
+                        newph[first_load].filesz = new_end;
+                    if (newph[first_load].memsz <
+                        newph[first_load].filesz)
+                        newph[first_load].memsz =
+                            newph[first_load].filesz;
+                    rc = write_full_at(fd, newph, (size_t) table_bytes,
+                                       (off_t) new_phoff);
+                    if (rc < 0)
+                        return rc;
+                    neh.phoff = new_phoff;
+                    neh.phnum = (uint16_t) (eh.phnum + 1);
+                    return write_full_at(fd, &neh, sizeof(neh), 0);
+                }
+            }
+        }
+    }
+
+    /* Fallback for binaries without slack: carve a nonessential phdr. */
     for (size_t p = 0; p < sizeof(preferred) / sizeof(preferred[0]); p++) {
         for (unsigned i = 0; i < eh.phnum; i++) {
             if (ph[i].type == preferred[p]) {
@@ -157,10 +231,6 @@ int kbox_vpid_elf_add_interp(int fd, const char *path)
     }
     if (chosen < 0)
         return -ENOSPC;
-    if (fstat(fd, &st) != 0)
-        return -errno;
-    plen = strlen(path) + 1;
-    path_off = st.st_size;
     rc = write_full_at(fd, path, plen, path_off);
     if (rc < 0)
         return rc;
