@@ -39,6 +39,7 @@ static void test_vpid_table_basic(void)
     ASSERT_EQ(kbox_vpid_count(&t), 1);
     ASSERT_EQ(kbox_vpid_remove_real(&t, 1002), 0);
     ASSERT_EQ(kbox_vpid_count(&t), 0);
+    kbox_vpid_destroy(&t);
 }
 
 static void test_vpid_table_root(void)
@@ -55,6 +56,7 @@ static void test_vpid_table_root(void)
     ASSERT_EQ(kbox_vpid_add(&t, self + 1, 2, 1), 0);
     ASSERT_EQ(kbox_vpid_vpid_for_real(&t, self + 1), 2);
     ASSERT_EQ(kbox_vpid_real_for_vpid(&t, 2), self + 1);
+    kbox_vpid_destroy(&t);
 }
 
 struct test_ehdr {
@@ -242,11 +244,13 @@ static void test_vpid_reap(void)
     ASSERT_EQ(kbox_vpid_add(&t, 1001, 3, 1), 0);
     ASSERT_EQ(kbox_vpid_reap_real(&t, 1001), 3);
     ASSERT_EQ(kbox_vpid_reap_real(&t, 1001), 3);
+    kbox_vpid_destroy(&t);
 
     kbox_vpid_init(&t, self);
     ASSERT_EQ(kbox_vpid_count(&t), 1);
     ASSERT_EQ(kbox_vpid_reap_real(&t, self), 1);
     ASSERT_EQ(kbox_vpid_count(&t), 1);
+    kbox_vpid_destroy(&t);
 }
 
 static void test_vpid_capacity(void)
@@ -262,6 +266,44 @@ static void test_vpid_capacity(void)
     ASSERT_EQ(kbox_vpid_remove_vpid(&t, 7), 0);
     ASSERT_EQ(kbox_vpid_count(&t), KBOX_VPID_MAX - 1);
     ASSERT_TRUE(kbox_vpid_alloc(&t) > 1);
+    kbox_vpid_destroy(&t);
+}
+
+static void test_vpid_dynamic_growth(void)
+{
+    struct kbox_vpid_table t;
+
+    ASSERT_EQ(kbox_vpid_init_limit(&t, 0, 8192), 0);
+    ASSERT_TRUE(kbox_vpid_capacity(&t) >= KBOX_VPID_MAX);
+    for (int i = 1; i <= 5000; i++)
+        ASSERT_EQ(kbox_vpid_add(&t, 200000 + i, i, 0), 0);
+    ASSERT_EQ(kbox_vpid_count(&t), 5000);
+    ASSERT_EQ(kbox_vpid_vpid_for_real(&t, 200001), 1);
+    ASSERT_EQ(kbox_vpid_real_for_vpid(&t, 5000), 205000);
+    ASSERT_EQ(kbox_vpid_remove_vpid(&t, 2500), 0);
+    ASSERT_EQ(kbox_vpid_vpid_for_real(&t, 202500), 0);
+    ASSERT_EQ(kbox_vpid_add(&t, 299999, 6000, 0), 0);
+    ASSERT_EQ(kbox_vpid_real_for_vpid(&t, 6000), 299999);
+    ASSERT_EQ(kbox_vpid_remove_real(&t, 299999), 0);
+    ASSERT_EQ(kbox_vpid_count(&t), 4999);
+    kbox_vpid_destroy(&t);
+}
+
+static void test_vpid_dynamic_limit(void)
+{
+    struct kbox_vpid_table t;
+
+    ASSERT_EQ(kbox_vpid_init_limit(&t, 0, 5000), 0);
+    for (int i = 1; i <= 5000; i++)
+        ASSERT_EQ(kbox_vpid_add(&t, 300000 + i, i, 0), 0);
+    ASSERT_EQ(kbox_vpid_count(&t), 5000);
+    ASSERT_EQ(kbox_vpid_alloc(&t), 0);
+    ASSERT_EQ(kbox_vpid_add(&t, 399999, 7000, 0), -ENOSPC);
+    ASSERT_EQ(kbox_vpid_remove_vpid(&t, 10), 0);
+    ASSERT_TRUE(kbox_vpid_alloc(&t) > 1);
+    ASSERT_EQ(kbox_vpid_add(&t, 399999, 7000, 0), 0);
+    ASSERT_EQ(kbox_vpid_count(&t), 5000);
+    kbox_vpid_destroy(&t);
 }
 
 void test_vpid_init(void)
@@ -272,4 +314,6 @@ void test_vpid_init(void)
     TEST_REGISTER(test_vpid_elf_interp);
     TEST_REGISTER(test_vpid_elf_preserves_relro);
     TEST_REGISTER(test_vpid_capacity);
+    TEST_REGISTER(test_vpid_dynamic_growth);
+    TEST_REGISTER(test_vpid_dynamic_limit);
 }

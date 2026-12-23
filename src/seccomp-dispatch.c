@@ -3832,11 +3832,13 @@ static size_t vproc_build_dir_entries(struct kbox_supervisor_ctx *ctx,
         n = vproc_add_dirent(out, max, n, "..", DT_DIR);
         n = vproc_add_dirent(out, max, n, "1", DT_DIR);
         if (vproc_is_seccomp(ctx)) {
-            for (int i = 0; i < KBOX_VPID_MAX; i++) {
+            unsigned vcap = kbox_vpid_capacity(KBOX_CTX_VPID(ctx));
+            for (unsigned i = 0; i < vcap; i++) {
                 const struct kbox_vpid_entry *e =
-                    &KBOX_CTX_VPID(ctx)->entries[i];
+                    kbox_vpid_entry_at(KBOX_CTX_VPID(ctx), i);
                 int dup = 0;
-                if (e->state != KBOX_VPID_ENTRY_ALLOCATED || e->vpid <= 1)
+                if (!e || e->state != KBOX_VPID_ENTRY_ALLOCATED ||
+                    e->vpid <= 1)
                     continue;
                 for (size_t k = 0; k < npids; k++) {
                     if (pids[k] == e->vpid) {
@@ -4183,7 +4185,7 @@ static int virtual_proc_maps_content(const struct kbox_supervisor_ctx *ctx,
         if (l > 0 && line[l - 1] == '\n')
             line[--l] = '\0';
         if (strstr(line, "memfd:lkl") || strstr(line, "kbox-build") ||
-            strstr(line, "/var/lib/kbox") || strstr(line, "/opt/kbox"))
+            strstr(line, "/home/container") || strstr(line, "/opt/kbox"))
             keep = 0;
         if (keep && !strstr(line, "kbox-shadow")) {
             slash = strchr(line, '/');
@@ -7009,7 +7011,7 @@ static struct kbox_dispatch forward_statfs(
 
 /* forward_fstatfs.  Virtual FDs have no host descriptor, so CONTINUE handed the
  * host kernel a number that does not exist there and every fstatfs() came back
- * EBADF (measured with lockprobe on WSL and proot sandbox).  Answer from LKL instead.
+ * EBADF (measured with lockprobe on WSL and Altare).  Answer from LKL instead.
  */
 static struct kbox_dispatch forward_fstatfs(
     const struct kbox_syscall_request *req,
@@ -7282,7 +7284,7 @@ int dup_tracee_fd(pid_t pid, int tracee_fd)
 }
 
 /* Temporary duplicate of a tracee pipe/file fd via /proc for mixed poll.
- * Works where pidfd_getfd is blocked (proot sandbox). The opened mode selects the
+ * Works where pidfd_getfd is blocked (Altare). The opened mode selects the
  * pipe direction: O_WRONLY only when the caller polls for POLLOUT alone.
  */
 static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
@@ -7325,7 +7327,7 @@ static int dup_tracee_fd_proc(pid_t pid, int tracee_fd, short events)
     return open(path, flags);
 }
 
-/* Duplicate a tracee host fd without pidfd_getfd (blocked on proot sandbox).
+/* Duplicate a tracee host fd without pidfd_getfd (blocked on Altare).
  * Order: pidfd_getfd -> supervisor sup_fd dup -> /proc/<pid>/fd open.
  * Returns a new supervisor fd (caller closes) or negative errno.
  */

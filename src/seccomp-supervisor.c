@@ -2598,6 +2598,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
                 kill(pid, SIGKILL);
                 waitpid(pid, &status, 0);
                 kbox_proc_fd_destroy_all(&ctx.proc_fd, ctx.sysnrs);
+                kbox_vpid_destroy(&ctx.vpid);
                 close(listener_fd);
                 if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
                     fprintf(stderr, "sigprocmask(SIG_SETMASK): %s\n",
@@ -2625,6 +2626,7 @@ int kbox_run_supervisor(const struct kbox_sysnrs *sysnrs,
     /* 4c. Enter supervisor loop. */
     exit_code = supervise_loop(&ctx);
     kbox_proc_fd_destroy_all(&ctx.proc_fd, ctx.sysnrs);
+    kbox_vpid_destroy(&ctx.vpid);
 
     /* Restore the caller's signal mask now that the signalfd is closed. */
     if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)

@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+/* Default table capacity; KBOX_VPID_LIMIT can raise it up to HARD_LIMIT. */
 #define KBOX_VPID_MAX 4096
+#define KBOX_VPID_LIMIT_MAX 65536
 #define KBOX_VPID_REAP_CACHE 64
 
 /* Private prctl() command range used by the guest vpid shim.  These values are
@@ -52,8 +54,23 @@ struct kbox_vpid_reap_entry {
     enum kbox_vpid_reap_state state;
 };
 
+struct kbox_vpid_map_slot {
+    uint32_t key;       /* 0 empty, 0xffffffff tombstone, else positive PID */
+    uint32_t slot_plus1;
+};
+
 struct kbox_vpid_table {
-    struct kbox_vpid_entry entries[KBOX_VPID_MAX];
+    struct kbox_vpid_entry *entries;
+    unsigned capacity;
+    unsigned limit;
+    unsigned used;
+    struct kbox_vpid_map_slot *real_map;
+    struct kbox_vpid_map_slot *vpid_map;
+    unsigned map_cap;
+    unsigned real_tombstones;
+    unsigned vpid_tombstones;
+    unsigned *free_slots;
+    unsigned free_top;
     struct kbox_vpid_reap_entry reap_cache[KBOX_VPID_REAP_CACHE];
     unsigned reap_next;
     unsigned next_vpid;
@@ -61,7 +78,13 @@ struct kbox_vpid_table {
 };
 
 void kbox_vpid_init(struct kbox_vpid_table *table, pid_t root_real);
+int kbox_vpid_init_limit(struct kbox_vpid_table *table, pid_t root_real,
+                         unsigned limit);
 void kbox_vpid_reset(struct kbox_vpid_table *table);
+void kbox_vpid_destroy(struct kbox_vpid_table *table);
+unsigned kbox_vpid_capacity(const struct kbox_vpid_table *table);
+const struct kbox_vpid_entry *kbox_vpid_entry_at(
+    const struct kbox_vpid_table *table, unsigned index);
 pid_t kbox_vpid_alloc(struct kbox_vpid_table *table);
 int kbox_vpid_add(struct kbox_vpid_table *table,
                   pid_t real,
@@ -93,4 +116,4 @@ int kbox_vpid_host_starttime(pid_t pid, unsigned long long *starttime_out);
 int kbox_vpid_elf_has_interp(int fd);
 int kbox_vpid_elf_add_interp(int fd, const char *path);
 
-#endif /* KBOX_VPID_H */
+#endif
